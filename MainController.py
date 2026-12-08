@@ -5,9 +5,13 @@ import signal
 import sys
 import json
 import re
+import hashlib
+import hmac
+import secrets
 import requests
 import time
 from datetime import datetime
+from urllib.parse import urlparse, parse_qs, parse_qsl
 from playwright.sync_api import sync_playwright
 
 from utils.task_lock import TaskLock
@@ -26,6 +30,44 @@ from utils.task_progress import (
 
 
 TIMESTAMP_LINE_RE = re.compile(r"^\[\d{2}:\d{2}:\d{2},\d{3}\]\s+\S")
+
+
+# ===== SEEKIN SIGN (port tu bundle JS cua seekin.ai) =====
+SEEKIN_API = "https://download.seekin.ai/ikool/media/download"
+SEEKIN_UA = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+             "(KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36")
+_SK_RE = [81, 126, 91, 189, 251, 6, 125, 91, 232, 23, 172, 71, 137, 207,
+          234, 102, 104, 193, 132, 209, 111, 228, 140]
+_SK_XA = [55, 66, 156]
+_SK_CHECK = 54
+
+
+def _seekin_base_key():
+    key, total = bytearray(), 0
+    for i, r in enumerate(_SK_RE):
+        b = (r ^ _SK_XA[i % 3] ^ ((i * 31 + 85) & 255)) & 255
+        key.append(b)
+        total = (total + b) % 251
+    if total != _SK_CHECK:
+        raise RuntimeError("seekin sign: key init sai")
+    return bytes(key)
+
+
+_SEEKIN_KEY = _seekin_base_key()
+
+
+def seekin_sign_headers(method, url, body=b"", lang="en", ts=None, nonce=None):
+    """Tao 4 header Lang/Timestamp/Nonce/Sign giong het frontend seekin."""
+    ts = int(ts if ts is not None else time.time() * 1000)
+    nonce = nonce or secrets.token_hex(16)
+    u = urlparse(url)
+    pairs = sorted(parse_qsl(u.query, keep_blank_values=True), key=lambda kv: kv[0])
+    query = "&".join(f"{k}={v}" for k, v in pairs)
+    body_hash = hashlib.sha256(body).hexdigest() if body else ""
+    msg = "\n".join([method.upper(), u.path, query, body_hash, str(ts), nonce, lang])
+    dyn_key = hmac.new(_SEEKIN_KEY, f"v2|{ts // 10000}".encode(), hashlib.sha256).digest()
+    sign = hmac.new(dyn_key, msg.encode("utf-8"), hashlib.sha256).hexdigest()
+    return {"Lang": lang, "Timestamp": str(ts), "Nonce": nonce, "Sign": sign}
 
 
 class MainController:
@@ -221,6 +263,12 @@ class MainController:
     J2_YT_MAX_ATTEMPTS = 10      # YouTube: so lan thu toi da (0 = vo han)
     J2_OTHER_MAX_ATTEMPTS = 10   # Douyin/TikTok/Facebook: so lan thu toi da (0 = vo han)
     J2_RETRY_DELAY = 2  # giay nghi giua cac lan thu
+    SEEKIN_MAX_ATTEMPTS = 10  # seekin.ai (fallback): so lan thu toi da
+    # YouTube qua seekin: cac ban 720p/480p... la video-only (khong co tieng). True = tai video-only +
+    # audio roi ghep bang ffmpeg (net hon, nang hon); False = chi dung ban co san tieng (360p).
+    SEEKIN_MERGE_HD = True
+    # itag YouTube la file da co ca hinh va tieng
+    SEEKIN_MUXED_ITAGS = frozenset({"18", "22", "37", "38", "43", "44", "45", "46", "59", "78"})
 
     def _download_via_j2download(self, url, output_path, j2_site):
         """Tai video tu j2download bang Playwright (YouTube: j2 tra event-stream)."""
@@ -282,127 +330,284 @@ class MainController:
             print(f"Loi J2 Playwright: {type(e).__name__}: {e}")
         return False
 
-    # === SEEKIN.AI CŨ (ĐÃ COMMENT, GIỮ LẠI ĐỂ THAM KHẢO) ===
-    '''
-    def _get_seekin_site(self, url):
-        """Xac dinh site seekin.ai dua tren loai URL"""
-        if "facebook.com" in url or "fb.watch" in url or "fb.com" in url:
-            return "https://www.seekin.ai/facebook-video-downloader"
-        elif "youtube.com" in url or "youtu.be" in url:
-            return "https://www.seekin.ai/youtube-video-downloader"
-        elif "douyin.com" in url:
-            return "https://www.seekin.ai/douyin-downloader"
-        elif "tiktok.com" in url:
-            return "https://www.seekin.ai/download-tiktok-no-watermark"
-        elif "instagram.com" in url:
-            return "https://www.seekin.ai/download-instagram-reels"
-        elif "twitter.com" in url or "x.com" in url:
-            return "https://www.seekin.ai/twitter-video-downloader"
-        else:
-            return "https://www.seekin.ai/"
+    # === SEEKIN.AI (FALLBACK khi j2download that bai het so lan thu) ===
+    # --- Helper cho seekin ---
+    @staticmethod
+    def _seekin_media_height(media):
+        """Doan chieu cao (px) tu nhan chat luong; None neu khong doan duoc."""
+        label = " ".join(str(media.get(k) or "") for k in
+                         ("format", "quality", "label", "resolution", "name")).lower()
+        m = re.search(r"\b(8k|4k|2k)\b", label)
+        if m:
+            return {"8k": 4320, "4k": 2160, "2k": 1440}[m.group(1)]
+        m = re.search(r"(\d{3,4})\s*p\b", label)
+        if m:
+            return int(m.group(1))
+        m = re.search(r"\d{3,4}\s*[x\u00d7]\s*(\d{3,4})", label)
+        if m:
+            return int(m.group(1))
+        return None
 
-    def _download_via_seekin_playwright(self, url, output_path):
-        """Dung Playwright de mo seekin.ai, dan link, bam nut, lay video_url tu response, tai bang requests"""
-        seekin_site = self._get_seekin_site(url)
-        for attempt in range(10):
-            try:
-                video_url = None
-                with sync_playwright() as p:
-                    browser = p.chromium.launch(headless=True)
-                    context = browser.new_context(
-                        user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
-                    )
-                    page = context.new_page()
+    @staticmethod
+    def _seekin_media_kind(media):
+        """'audio' | 'video_only' (YouTube DASH, khong co tieng) | 'video' (da co tieng)."""
+        url = str(media.get("url") or "")
+        fmt = " ".join(str(media.get(k) or "") for k in ("type", "format", "ext", "extension")).lower()
+        q = parse_qs(urlparse(url).query)
+        mime = (q.get("mime") or [""])[0].lower()
+        if mime.startswith("audio") or any(x in fmt for x in ("audio", "mp3", "m4a", "wav", "opus")):
+            return "audio"
+        if "googlevideo.com" in url:
+            itag = (q.get("itag") or [""])[0]
+            ratebypass = (q.get("ratebypass") or [""])[0]
+            if itag and itag not in MainController.SEEKIN_MUXED_ITAGS and ratebypass != "yes":
+                return "video_only"
+        return "video"
 
-                    # Lang nghe response tu API
-                    def handle_response(response):
-                        nonlocal video_url
-                        if "api.seekin.ai/ikool/media/download" in response.url:
-                            try:
-                                data = response.json()
-                                if data.get("code") == "0000":
-                                    medias = data.get("data", {}).get("medias", [])
-                                    if medias:
-                                        # Chon chat luong tot nhat
-                                        quality_order = ["8K", "4K", "2160p", "1080p", "720p", "540p", "480p", "360p"]
-                                        selected = None
-                                        for q in quality_order:
-                                            selected = next((m for m in medias if q in (m.get("format") or "")), None)
-                                            if selected:
-                                                break
-                                        if not selected:
-                                            selected = next((m for m in medias if m.get("url")), None)
-                                        if selected:
-                                            video_url = selected["url"]
-                                            format_label = selected.get("format", "unknown")
-                                            print(f"Tim thay link: {format_label}")
-                            except Exception:
-                                pass
+    def _seekin_build_plans(self, medias):
+        """Tra ve [(nhan, video_media, audio_media | None)] theo thu tu uu tien thu tai.
+        Bo qua ban 'locked'. Uu tien <=720p (goi mien phi). Khong bao gio dung video-only don le
+        (se mat tieng, STT va tron audio se hong)."""
+        videos, only, audios, seen = [], [], [], set()
+        for m in medias or []:
+            if not isinstance(m, dict) or not m.get("url") or m.get("locked") or m["url"] in seen:
+                continue
+            seen.add(m["url"])
+            kind = self._seekin_media_kind(m)
+            (audios if kind == "audio" else only if kind == "video_only" else videos).append(m)
 
-                    page.on("response", handle_response)
+        def rank(m):
+            h = self._seekin_media_height(m)
+            if h is None:
+                return (2, 0)
+            return (0, -h) if h <= 720 else (1, h)
 
-                    print(f"Dang mo {seekin_site} (lan {attempt + 1}/10)...")
-                    page.goto(seekin_site, wait_until="networkidle")
-                    page.wait_for_timeout(1000)
+        videos.sort(key=rank)
+        only.sort(key=rank)
+        audios.sort(key=lambda m: -(m.get("fileSize") or 0))
 
-                    # Dan link URL vao input
-                    print("Dang dan link...")
-                    page.fill('input[placeholder*="Enter your link"], input[placeholder*="paste"], input[type="url"], input[id*="url"], input[name*="url"]', url)
-                    page.wait_for_timeout(500)
+        plans = []
+        if self.SEEKIN_MERGE_HD and only and audios and shutil.which("ffmpeg"):
+            h_only = self._seekin_media_height(only[0]) or 0
+            h_mux = (self._seekin_media_height(videos[0]) or 0) if videos else -1
+            if h_only > h_mux:
+                plans.append((f"{only[0].get('quality') or h_only} ghep video+audio",
+                              only[0], audios[0]))
+        for m in videos:
+            plans.append((str(m.get("quality") or m.get("format") or "?"), m, None))
+        return plans
 
-                    # Bam nut download
-                    print("Dang bam nut download...")
-                    page.click('button[type="submit"], button:has-text("Download"), button:has-text("Get"), button:has-text("Start")')
-                    page.wait_for_timeout(3000)
+    def _seekin_fetch_file(self, url, path, headers, size=None):
+        """Tai file. Uu tien tai tung doan Range 8MB (tranh googlevideo han che toc do);
+        loi thi tai mot mach. Tra ve True neu file co noi dung."""
+        def _rm():
+            if os.path.exists(path):
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
 
-                    browser.close()
-
-                # Neu co video_url, tai bang requests
-                if video_url:
-                    print(f"Dang tai video tu: {video_url[:80]}...")
-                    with requests.get(video_url, stream=True, timeout=120) as r:
+        try:
+            chunk = 8 * 1024 * 1024
+            total = int(size) if size else None
+            pos, last_print = 0, 0
+            with open(path, "wb") as f:
+                while total is None or pos < total:
+                    end = pos + chunk - 1
+                    if total:
+                        end = min(end, total - 1)
+                    h = dict(headers)
+                    h["Range"] = f"bytes={pos}-{end}"
+                    with requests.get(url, headers=h, stream=True, timeout=(15, 120)) as r:
+                        if r.status_code == 416 and pos > 0:
+                            break
                         r.raise_for_status()
-                        with open(output_path, 'wb') as f:
-                            for chunk in r.iter_content(chunk_size=8192):
-                                f.write(chunk)
-                    if os.path.exists(output_path):
+                        if r.status_code != 206:
+                            raise RuntimeError(f"Server khong ho tro Range (HTTP {r.status_code})")
+                        found = re.search(r"/(\d+)\s*$", r.headers.get("Content-Range") or "")
+                        if found:
+                            total = int(found.group(1))
+                        got = 0
+                        for part in r.iter_content(chunk_size=1 << 16):
+                            if part:
+                                f.write(part)
+                                got += len(part)
+                        if got == 0:
+                            raise RuntimeError("Doan tai ve rong")
+                        pos += got
+                    if pos - last_print >= 64 * 1024 * 1024:
+                        last_print = pos
+                        print(f"   ... da tai {pos / 1048576:.0f}"
+                              f"{'/%.0f' % (total / 1048576) if total else ''} MB")
+            if pos > 0:
+                return True
+        except Exception as e:
+            print(f"   Tai theo doan loi ({type(e).__name__}: {e}) -> thu tai mot mach")
+        _rm()
+        with requests.get(url, headers=headers, stream=True, timeout=(15, 300)) as r:
+            r.raise_for_status()
+            if "text/html" in (r.headers.get("content-type") or "").lower():
+                raise RuntimeError("Link tra ve trang web, khong phai video")
+            with open(path, "wb") as f:
+                for part in r.iter_content(chunk_size=1 << 18):
+                    if part:
+                        f.write(part)
+        return os.path.exists(path) and os.path.getsize(path) > 0
+
+    def _seekin_fetch_plan(self, vmedia, amedia, output_path, headers):
+        """Thuc hien 1 phuong an: tai thang (co san tieng) hoac tai video + audio roi ghep ffmpeg."""
+        v_tmp, a_tmp = output_path + ".v.tmp", output_path + ".a.tmp"
+
+        def _rm(*paths):
+            for x in paths:
+                if os.path.exists(x):
+                    try:
+                        os.remove(x)
+                    except OSError:
+                        pass
+
+        try:
+            if amedia is None:
+                ok = self._seekin_fetch_file(vmedia["url"], output_path, headers, vmedia.get("fileSize"))
+                if not ok:
+                    _rm(output_path)
+                return ok
+            if not (self._seekin_fetch_file(vmedia["url"], v_tmp, headers, vmedia.get("fileSize"))
+                    and self._seekin_fetch_file(amedia["url"], a_tmp, headers, amedia.get("fileSize"))):
+                return False
+            print("   Ghep video + audio bang ffmpeg...")
+            res = subprocess.run(
+                ["ffmpeg", "-y", "-loglevel", "error", "-i", v_tmp, "-i", a_tmp,
+                 "-map", "0:v:0", "-map", "1:a:0", "-c", "copy",
+                 "-movflags", "+faststart", "-f", "mp4", output_path],
+                capture_output=True, text=True, timeout=1800)
+            if res.returncode != 0:
+                print(f"   ffmpeg ghep loi: {(res.stderr or '')[-400:]}")
+                _rm(output_path)
+                return False
+            return os.path.exists(output_path) and os.path.getsize(output_path) > 0
+        except Exception as e:
+            print(f"   seekin: tai loi: {type(e).__name__}: {e}")
+            _rm(output_path)
+            return False
+        finally:
+            _rm(v_tmp, a_tmp)
+
+    # --- Goi API seekin truc tiep (co ky sign), khong dung Playwright ---
+    def _seekin_request(self, method, url, body_obj=None, timeout=30):
+        body = b""
+        if body_obj is not None:
+            body = json.dumps(body_obj, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        headers = {
+            "Accept": "*/*",
+            "Content-Type": "application/json",
+            "Origin": "https://www.seekin.ai",
+            "Referer": "https://www.seekin.ai/",
+            "User-Agent": SEEKIN_UA,
+        }
+        headers.update(seekin_sign_headers(method, url, body, lang="en"))
+        resp = requests.request(method, url, headers=headers,
+                                data=body or None, timeout=timeout)
+        try:
+            return resp.json()
+        except ValueError:
+            raise RuntimeError(f"seekin HTTP {resp.status_code}: {resp.text[:200]}")
+
+    def _seekin_fetch_medias(self, url):
+        """Goi API seekin, tra ve list medias. Xu ly ca nhanh YouTube code 5023 (resolve + poll)."""
+        d = self._seekin_request("POST", SEEKIN_API, {"url": url})
+
+        if str(d.get("code")) == "5023":
+            if not self._is_youtube_url(url):
+                raise RuntimeError("seekin: video can xu ly lai (5023)")
+            resolve = SEEKIN_API.replace("/media/download", "/youtube/download/resolve")
+            r = self._seekin_request("POST", resolve, {"url": url})
+            if str(r.get("code")) != "0000":
+                raise RuntimeError(f"seekin resolve loi: {r.get('msg')}")
+            data = r.get("data") or {}
+            if data.get("medias"):
+                d = r
+            else:
+                task_id = data.get("taskId")
+                if not task_id:
+                    raise RuntimeError("seekin resolve: khong co taskId")
+                deadline = time.time() + 35
+                while data.get("status") == "processing":
+                    if time.time() > deadline:
+                        raise RuntimeError("seekin resolve: het thoi gian cho")
+                    time.sleep(2)
+                    r = self._seekin_request("GET", f"{resolve}/{task_id}")
+                    if str(r.get("code")) != "0000" or not r.get("data"):
+                        raise RuntimeError(f"seekin poll loi: {r.get('msg')}")
+                    data = r["data"]
+                d = data.get("result")
+                if not d or str(d.get("code")) != "0000":
+                    raise RuntimeError(f"seekin resolve that bai: {(d or {}).get('msg')}")
+
+        if str(d.get("code")) != "0000":
+            raise RuntimeError(f"seekin loi: code={d.get('code')} msg={d.get('msg')}")
+        medias = (d.get("data") or {}).get("medias") or []
+        if not medias:
+            raise RuntimeError("seekin: khong co medias")
+        return medias
+
+    def _download_via_seekin_api(self, url, output_path):
+        """Fallback: goi thang API seekin.ai (co ky sign), khong can Playwright."""
+        dl_headers = {"User-Agent": SEEKIN_UA, "Referer": "https://www.seekin.ai/"}
+        for attempt in range(self.SEEKIN_MAX_ATTEMPTS):
+            label = f"lan {attempt + 1}/{self.SEEKIN_MAX_ATTEMPTS}"
+            try:
+                print(f"Goi API seekin ({label})...")
+                medias = self._seekin_fetch_medias(url)
+                plans = self._seekin_build_plans(medias)
+                if not plans:
+                    print(f"seekin: khong co ban tai phu hop ({label}), co {len(medias)} media.")
+                    time.sleep(self.J2_RETRY_DELAY)
+                    continue
+                for tag, vmedia, amedia in plans:
+                    print(f"   seekin chon: {tag}")
+                    if self._seekin_fetch_plan(vmedia, amedia, output_path, dl_headers):
                         return True
-
-                print("Khong lay duoc link video tu seekin.ai")
-                continue
-
+                    print(f"   seekin: ban {tag} that bai, thu ban khac...")
             except Exception as e:
-                print(f"Loi seekin Playwright (lan {attempt + 1}): {e}")
-                continue
-
+                print(f"Loi seekin API ({label}): {type(e).__name__}: {e}")
+            time.sleep(self.J2_RETRY_DELAY)
         return False
 
     def _download_seekin(self, url, output_path):
-        """Tai video bang seekin.ai - Playwright dan link bam nut, requests tai video"""
-        return self._download_via_seekin_playwright(url, output_path)
-    '''
+        """Tai video bang API seekin.ai (goi truc tiep, co ky sign)."""
+        return self._download_via_seekin_api(url, output_path)
 
     def DownloadVideo(self, url, output_path):
         print(f"Dang tai video tu: {url}")
         # Tải vào file tạm; chỉ thay file chính khi video đã đọc được.
         tmp_path = output_path + ".part.mp4"
-        if os.path.exists(tmp_path):
-            try:
-                os.remove(tmp_path)
-            except OSError:
-                pass
 
-        j2_site = self._get_j2download_site(url)
-        ok = self._download_via_j2download(url, tmp_path, j2_site)
-        if not ok or not self._video_ready(tmp_path):
+        def _clean_tmp():
             if os.path.exists(tmp_path):
                 try:
                     os.remove(tmp_path)
                 except OSError:
                     pass
-            return False
-        os.replace(tmp_path, output_path)
-        return True
+
+        _clean_tmp()
+
+        # 1) j2download (toi da J2_*_MAX_ATTEMPTS lan)
+        j2_site = self._get_j2download_site(url)
+        ok = self._download_via_j2download(url, tmp_path, j2_site)
+        if ok and self._video_ready(tmp_path):
+            os.replace(tmp_path, output_path)
+            return True
+        _clean_tmp()
+
+        # 2) Fallback: seekin.ai (toi da SEEKIN_MAX_ATTEMPTS lan)
+        print("j2download that bai -> chuyen sang seekin.ai...")
+        ok = self._download_seekin(url, tmp_path)
+        if ok and self._video_ready(tmp_path):
+            os.replace(tmp_path, output_path)
+            return True
+        _clean_tmp()
+        return False
 
     def CheckGoogleToken(self):
         key_path = os.path.join(self.BaseDir, "service-account.json")
