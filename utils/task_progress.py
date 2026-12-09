@@ -1,21 +1,54 @@
 import hashlib
 import json
 import os
+import copy
+import threading
+from contextlib import contextmanager
 from datetime import datetime
 
 
 PROGRESS_VERSION = 1
+_WRITE_LOCK = threading.RLock()
+
+
+@contextmanager
+def progress_file_lock(path):
+    """Cross-process advisory lock for read/modify/write progress updates."""
+    lock_path = path + ".lock"
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    with open(lock_path, "a+b") as lock_file:
+        if os.name == "nt":
+            import msvcrt
+            lock_file.seek(0)
+            if lock_file.tell() == 0:
+                lock_file.write(b"0")
+                lock_file.flush()
+            lock_file.seek(0)
+            msvcrt.locking(lock_file.fileno(), msvcrt.LK_LOCK, 1)
+            try:
+                yield
+            finally:
+                lock_file.seek(0)
+                msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
 # Thứ tự stage trong pipeline.
-STAGE_ORDER = ["stt", "translate", "filter", "preprocess", "png_overlay", "render"]
+STAGE_ORDER = ["stt", "translate", "filter", "preprocess", "png_overlay", "blur", "render"]
 
 # reset stage X thì các stage phụ thuộc cũng phải làm lại.
 DEPENDENTS = {
     "stt": ["translate", "filter", "render"],
     "translate": ["filter", "render"],
     "filter": ["render"],
-    "preprocess": ["png_overlay", "render"],
-    "png_overlay": ["render"],
+    "preprocess": ["png_overlay", "blur", "render"],
+    "png_overlay": ["blur", "render"],
+    "blur": ["render"],
 }
 
 # Chỉ các key này ảnh hưởng tới nội dung video. Thay đổi chúng => làm lại task.
@@ -34,6 +67,16 @@ FINGERPRINT_KEYS = [
     "png_anchor", "png_width_percent", "png_start_time", "png_end_time",
     "png_full_video",
 ]
+
+# These video options invalidate only their dependent video stages. They are
+# tracked in progress.json but excluded from the task-wide resume hash.
+STAGE_FINGERPRINT_KEYS = {
+    "preprocess": ["speed", "quality", "audio_mode", "bgm_file", "brightness", "cut_start", "cut_end"],
+    "png_overlay": ["enable_png_overlay", "png_path", "png_pos_x", "png_pos_y", "png_anchor",
+                    "png_width_percent", "png_start_time", "png_end_time", "png_full_video"],
+    "blur": ["blur_sub", "blur_start_percent", "blur_end_percent", "blur_intensity"],
+}
+STAGE_ONLY_FINGERPRINT_KEYS = {key for keys in STAGE_FINGERPRINT_KEYS.values() for key in keys}
 
 
 def _now():
@@ -55,6 +98,7 @@ def load_progress_file(path):
         return None
     if not isinstance(data.get("stages"), dict):
         return None
+    data["_stage_baseline"] = copy.deepcopy(data["stages"])
     return data
 
 
@@ -66,11 +110,12 @@ def atomic_write_json(path, data):
     parent = os.path.dirname(os.path.abspath(path))
     os.makedirs(parent, exist_ok=True)
     tmp_path = path + ".tmp"
-    with open(tmp_path, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2, default=str)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp_path, path)
+    with _WRITE_LOCK:
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2, default=str)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, path)
 
 
 def atomic_write_text(path, text):
@@ -85,8 +130,45 @@ def atomic_write_text(path, text):
 
 
 def save_progress_file(path, data):
-    data["updated_at"] = _now()
-    atomic_write_json(path, data)
+    with progress_file_lock(path):
+        # Merge stage updates from concurrent workers so a stale in-memory
+        # snapshot cannot erase another branch's completed stages.
+        current = load_progress_file(path) or {}
+        merged = dict(current)
+        merged.update({k: v for k, v in data.items() if k != "stages"})
+        reset_stages = set(data.pop("_reset_stages", []))
+        stages = dict(current.get("stages") or {})
+        incoming_stages = data.get("stages") or {}
+        baseline = data.pop("_stage_baseline", {})
+        changed_stages = {
+            name for name, value in incoming_stages.items()
+            if value != baseline.get(name)
+        }
+        if not current:
+            # Persist the full initial stage map; it equals the baseline but
+            # has no prior file to merge with yet.
+            changed_stages.update(incoming_stages)
+        for name in changed_stages | reset_stages:
+            incoming = incoming_stages.get(name)
+            stages[name] = dict(incoming or {})
+        merged["stages"] = stages
+        merged["updated_at"] = _now()
+        merged.pop("_stage_baseline", None)
+        atomic_write_json(path, merged)
+        # Keep existing stage dictionaries alive: callers (for example
+        # gemini_trans) retain references to an individual stage while they
+        # append checkpoint chunks across several saves.
+        for key, value in merged.items():
+            if key != "stages":
+                data[key] = value
+        live_stages = data.setdefault("stages", {})
+        for name, value in merged["stages"].items():
+            if isinstance(live_stages.get(name), dict):
+                live_stages[name].clear()
+                live_stages[name].update(value)
+            else:
+                live_stages[name] = value
+        data["_stage_baseline"] = copy.deepcopy(merged["stages"])
     return data
 
 
@@ -96,7 +178,7 @@ def save_progress(task_dir, data):
 
 def empty_progress(task_id="", config_fp=None, source=None):
     now = _now()
-    return {
+    progress = {
         "version": PROGRESS_VERSION,
         "task_id": task_id,
         "created_at": now,
@@ -104,17 +186,33 @@ def empty_progress(task_id="", config_fp=None, source=None):
         "fingerprint": {"config": config_fp, "source": source or {}},
         "stages": {name: {"done": False} for name in STAGE_ORDER},
     }
+    progress["_stage_baseline"] = copy.deepcopy(progress["stages"])
+    return progress
 
 
-def fingerprint_config(cfg):
+def fingerprint_config(cfg, exclude_keys=()):
     """Hash các key config ảnh hưởng tới nội dung video."""
+    excluded = set(exclude_keys)
     raw = json.dumps(
-        {key: cfg.get(key) for key in FINGERPRINT_KEYS},
+        {key: cfg.get(key) for key in FINGERPRINT_KEYS if key not in excluded},
         sort_keys=True,
         ensure_ascii=False,
         default=str,
     )
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def stage_fingerprint_values(cfg):
+    return {stage: {key: cfg.get(key) for key in keys}
+            for stage, keys in STAGE_FINGERPRINT_KEYS.items()}
+
+
+def changed_video_stage(old_values, new_values):
+    if not isinstance(old_values, dict):
+        return None
+    changed = {stage for stage, values in new_values.items()
+               if old_values.get(stage) != values}
+    return min(changed, key=STAGE_ORDER.index) if changed else None
 
 
 def source_identity(path):
@@ -172,4 +270,5 @@ def reset_from(progress, stage):
     stages = progress.setdefault("stages", {})
     for name in reset:
         stages[name] = {"done": False}
+    progress["_reset_stages"] = sorted(reset)
     return reset

@@ -7,6 +7,7 @@ import argparse
 import sys
 
 from utils.ffmpeg import get_codec_config, get_best_codec
+from utils.video_profiles import get_preprocess_color_params
 
 logging.basicConfig(level=logging.INFO, format='%(message)s')
 
@@ -45,8 +46,7 @@ def pre_process(task_dir, mode='duck', bgm_file=None, speed=1.0, max_fps=60, qua
 
     # Random params for bypass
     v_setpts = round(1.0 / speed, 3)
-    r_contrast = round(random.uniform(1.02, 1.08), 2)
-    r_sat = round(random.uniform(1.03, 1.10), 2)
+    r_contrast, r_sat = get_preprocess_color_params(input_path)
     target_fps = min(max_fps, 60)
 
     # Audio speed filter
@@ -119,6 +119,7 @@ def pre_process(task_dir, mode='duck', bgm_file=None, speed=1.0, max_fps=60, qua
         "-bufsize", codec_cfg.get("bufsize", "16M"),
         "-pix_fmt", "yuv420p",
         "-c:a", "aac", "-b:a", "192k", "-map_metadata", "-1",
+        "-t", str(max(0.0, duration - cut_start - cut_end) / speed),
         tmp_output_path
     ]
 

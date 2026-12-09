@@ -2,6 +2,7 @@ import os
 import sys
 import subprocess
 import argparse
+from utils.video_profiles import get_png_overlay_position_expr
 
 
 def get_video_dimensions(video_path):
@@ -105,8 +106,7 @@ def apply_png_overlay(input_video, output_video, png_path, pos_x=50, pos_y=10,
 
     # 3. Tinh toa do overlay
     # Trong overlay filter: W/H = main video, w/h (overlay_w/overlay_h) = scaled PNG
-    x_expr = f"(W-w)*{_fmt(pos_x)}/100"
-    y_expr = f"(H-h)*{_fmt(pos_y)}/100"
+    x_expr, y_expr = get_png_overlay_position_expr(anchor, _fmt(pos_x), _fmt(pos_y))
 
     # 4. Xu ly enable (start_time, end_time)
     if full_video:
@@ -151,6 +151,20 @@ def apply_png_overlay(input_video, output_video, png_path, pos_x=50, pos_y=10,
             print(f"[PNG_OVERLAY] Loi: file output khong duoc tao.")
             return False
     except subprocess.CalledProcessError as e:
+        if codec == "h264_nvenc":
+            _cleanup()
+            print("[PNG_OVERLAY] NVENC khong chay duoc; thu lai bang libx264.")
+            cpu_cmd = list(cmd)
+            codec_pos = cpu_cmd.index("h264_nvenc")
+            cpu_cmd[codec_pos] = "libx264"
+            cpu_cmd[cpu_cmd.index("p4")] = "medium"
+            try:
+                subprocess.run(cpu_cmd, check=True, capture_output=True, text=True)
+                return _commit()
+            except subprocess.CalledProcessError as cpu_error:
+                _cleanup()
+                print(f"[PNG_OVERLAY] FFmpeg CPU error: {cpu_error.stderr}")
+                return False
         _cleanup()
         print(f"[PNG_OVERLAY] FFmpeg error: {e.stderr}")
         return False

@@ -116,7 +116,9 @@ def format_timestamp(seconds):
     return f"[{hours:02d}:{minutes:02d}:{secs:02d},{ms:03d}]"
 
 
-def _transcribe_to_file(model, audio_path, output_path, language):
+def _transcribe_to_file(model, audio_path, output_path, language, cancel_event=None):
+    if cancel_event is not None and cancel_event.is_set():
+        raise InterruptedError("STT cancelled because the video branch failed")
     segments, info = model.transcribe(
         audio_path,
         language=language,
@@ -130,12 +132,16 @@ def _transcribe_to_file(model, audio_path, output_path, language):
         with open(tmp_path, "w", encoding="utf-8") as f:
             # segments là generator: việc inference thực sự diễn ra khi lặp ở đây.
             for segment in segments:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise InterruptedError("STT cancelled because the video branch failed")
                 ts_str = format_timestamp(segment.start)
                 text = segment.text.strip()
                 if text:
                     line = f"{ts_str} {text}"
                     f.write(line + "\n")
                     print(f"[STT] {line}")
+            if cancel_event is not None and cancel_event.is_set():
+                raise InterruptedError("STT cancelled because the video branch failed")
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp_path, output_path)
@@ -154,17 +160,23 @@ def _is_cuda_oom(error):
     return "out of memory" in message and ("cuda" in message or "gpu" in message)
 
 
-def process_video(input_path, output_path, device="cuda", language="zh", model_size="small", num_workers=1):
+def process_video(input_path, output_path, device="cuda", language="zh", model_size="small",
+                  num_workers=1, cancel_event=None):
     audio_temp = f"{input_path}_temp.mp3"
     video = None
     gpu_admission = None
     gpu_admission_token = None
     num_workers = max(1, int(num_workers))
 
+    if cancel_event is not None and cancel_event.is_set():
+        return False
+
     print(f"--- 1. Extracting audio from {input_path}... ---")
     try:
         video = VideoFileClip(input_path)
         video.audio.write_audiofile(audio_temp, logger=None)
+        if cancel_event is not None and cancel_event.is_set():
+            raise InterruptedError("STT cancelled because the video branch failed")
     except Exception as e:
         print(f"ERROR Moviepy: {e}")
         if video is not None:
@@ -198,7 +210,7 @@ def process_video(input_path, output_path, device="cuda", language="zh", model_s
             print(f"--- 2. Getting shared Whisper {selected_device} ({model_size})... ---")
             model = get_model(model_size, selected_device, model_workers)
             print(f"--- 3. Transcribing on {selected_device} (Language: {language})... ---")
-            _transcribe_to_file(model, audio_temp, output_path, language)
+            _transcribe_to_file(model, audio_temp, output_path, language, cancel_event)
         except Exception as error:
             if selected_device != "cuda" or not _is_cuda_oom(error):
                 raise
@@ -224,7 +236,7 @@ def process_video(input_path, output_path, device="cuda", language="zh", model_s
                 print(f"--- STT retry route: GPU (limit={new_limit}/{num_workers}) ---")
                 try:
                     retry_model = get_model(model_size, "cuda", gpu_admission_token)
-                    _transcribe_to_file(retry_model, audio_temp, output_path, language)
+                    _transcribe_to_file(retry_model, audio_temp, output_path, language, cancel_event)
                 except Exception as retry_error:
                     if not _is_cuda_oom(retry_error):
                         raise
@@ -240,7 +252,7 @@ def process_video(input_path, output_path, device="cuda", language="zh", model_s
                 cpu_workers = max(1, num_workers - new_limit)
                 print(f"--- STT retry route: CPU (workers={cpu_workers}) ---")
                 cpu_model = get_model(model_size, "cpu", cpu_workers)
-                _transcribe_to_file(cpu_model, audio_temp, output_path, language)
+                _transcribe_to_file(cpu_model, audio_temp, output_path, language, cancel_event)
 
         print("--- DONE ---")
         return True

@@ -72,7 +72,7 @@ def generate_ass(events, output_path, font_size=32, alignment=2, margin_v=40, ma
         font_name = os.path.splitext(os.path.basename(font_name))[0]
 
     primary = hex_to_ass_color(font_color)       # Màu chữ
-    outline = hex_to_ass_color(outline_color)     # Màu viền
+    outline_clr = hex_to_ass_color(outline_color) # Màu viền
     back = hex_to_ass_color(back_color)           # Màu nền
     bold_flag = "1" if bold else "0"
 
@@ -81,7 +81,7 @@ def generate_ass(events, output_path, font_size=32, alignment=2, margin_v=40, ma
             "[Script Info]\nScriptType: v4.00+\nPlayResX: 384\nPlayResY: 640\n\n"
             "[V4+ Styles]\n"
             "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n"
-            f"Style: Default,{font_name},{font_size},{primary},&H000000FF,{outline},{back},{bold_flag},0,0,0,100,100,0,0,{border_style},{outline},{shadow},{alignment},{margin_l},{margin_r},{margin_v},1\n\n"
+            f"Style: Default,{font_name},{font_size},{primary},&H000000FF,{outline_clr},{back},{bold_flag},0,0,0,100,100,0,0,{border_style},{outline},{shadow},{alignment},{margin_l},{margin_r},{margin_v},1\n\n"
             "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
             + "\n".join(events)
         )

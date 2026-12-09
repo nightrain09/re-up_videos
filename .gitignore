@@ -1,17 +1,14 @@
-# Python
+
 __pycache__/
 venv/
 *.pyc
 
-# Credentials - KHÔNG push lên Git!
 service-account.json
 tokens.json
 
-# Model files (dung lượng lớn)
 rvc/**/*.pth
 rvc/**/*.index
 
-# Output & Temp
 final_output/
 Tasks/
 tmp_*.wav
@@ -40,3 +37,5 @@ transfile.py
 .idea/
 Untitled Folder/
 tests/
+bgm/
+dock/

@@ -12,6 +12,19 @@ def get_video_duration(file_path):
     return float(subprocess.check_output(cmd).decode().strip())
 
 
+def get_processed_video_duration(source_duration, speed=1.0, cut_start=0, cut_end=0):
+    """Predict duration after pre_process_video cuts and setpts speed change."""
+    source_duration = max(0.0, float(source_duration))
+    speed = float(speed)
+    if speed <= 0:
+        raise ValueError("speed must be greater than zero")
+    cut_start = max(0.0, float(cut_start))
+    cut_end = max(0.0, float(cut_end))
+    effective_cut_end = cut_end if source_duration > cut_end else 0.0
+    kept = max(0.0, source_duration - cut_start - effective_cut_end)
+    return kept / speed
+
+
 def get_best_codec(device="auto"):
     """Phát hiện codec phù hợp: NVENC nếu có GPU, libx264 nếu không"""
     if device == "cpu":

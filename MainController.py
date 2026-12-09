@@ -10,8 +10,11 @@ import hmac
 import secrets
 import requests
 import time
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from urllib.parse import urlparse, parse_qs, parse_qsl
+from utils.ffmpeg import get_video_duration
 from playwright.sync_api import sync_playwright
 
 from utils.task_lock import TaskLock
@@ -26,10 +29,25 @@ from utils.task_progress import (
     save_progress,
     source_identity,
     stage_done,
+    changed_video_stage as get_changed_video_stage,
+    STAGE_ONLY_FINGERPRINT_KEYS,
 )
 
 
 TIMESTAMP_LINE_RE = re.compile(r"^\[\d{2}:\d{2}:\d{2},\d{3}\]\s+\S")
+MERGE_THRESHOLD_SECONDS = 3600
+
+
+def choose_processing_mode(requested_mode, duration_seconds):
+    """Resolve auto at the strict one-hour boundary."""
+    if requested_mode != "auto":
+        return requested_mode
+    return "merged" if duration_seconds > MERGE_THRESHOLD_SECONDS else "safe"
+
+
+def voice_requires_safe_fallback(processing_mode, voice_type):
+    """RVC and VieNeu keep their existing renderer until merged paths exist."""
+    return processing_mode == "merged" and voice_type in {"RVC", "VIENEU"}
 
 
 # ===== SEEKIN SIGN (port tu bundle JS cua seekin.ai) =====
@@ -73,6 +91,10 @@ def seekin_sign_headers(method, url, body=b"", lang="en", ts=None, nonce=None):
 class MainController:
     def __init__(self):
         self.children = []
+        self._children_lock = threading.RLock()
+        self._progress_lock = threading.RLock()
+        self._workflow_context = threading.local()
+        self.children_by_task = {}
         signal.signal(signal.SIGINT, self._terminate_all_children)
         signal.signal(signal.SIGTERM, self._terminate_all_children)
 
@@ -86,9 +108,11 @@ class MainController:
         self.OutputDir = os.path.join(self.BaseDir, "final_output")
         os.makedirs(self.OutputDir, exist_ok=True)
 
-    def terminate_children(self):
+    def terminate_children(self, task_id=None):
         """Kill các process con đang chạy (dùng khi đóng app hoặc nhận signal)."""
-        for proc in list(self.children):
+        with self._children_lock:
+            children = list(self.children_by_task.get(task_id, ())) if task_id else list(self.children)
+        for proc in children:
             if proc.poll() is None:
                 try:
                     if sys.platform == "win32":
@@ -98,7 +122,12 @@ class MainController:
                         os.killpg(pgid, signal.SIGKILL)
                 except Exception:
                     pass
-        self.children.clear()
+        with self._children_lock:
+            self.children[:] = [proc for proc in self.children if proc.poll() is None]
+            for key, procs in list(self.children_by_task.items()):
+                self.children_by_task[key] = [proc for proc in procs if proc.poll() is None]
+                if not self.children_by_task[key]:
+                    del self.children_by_task[key]
 
     def _terminate_all_children(self, signum=None, frame=None):
         signal.signal(signal.SIGINT, signal.SIG_IGN)
@@ -107,37 +136,95 @@ class MainController:
         print("[HETHONG] Da quet sach. Thoat.")
         os._exit(1)
 
-    def _run_process(self, command):
+    def _run_process(self, command, log_prefix=None):
+        started = time.monotonic()
+        command = list(command)
         kwargs = {}
         if sys.platform != "win32":
             kwargs.update(preexec_fn=os.setsid)
         if command[0] == "python":
             command.insert(1, "-u")
-        proc = subprocess.Popen(command, **kwargs)
-        self.children.append(proc)
+            script_name = os.path.basename(command[2])
+        else:
+            script_name = os.path.basename(command[0])
+        step_names = {
+            "pre_process_video.py": "Preprocess video",
+            "subVideo_png_overlay.py": "PNG overlay",
+            "apply_video_blur.py": "Blur video",
+            "gemini_trans.py": "Gemini translation",
+            "filter.py": "Subtitle filter",
+            "trans.py": "Translation",
+            "transfile.py": "File translation",
+            "subVideo_gg.py": "TTS and final render",
+            "subVideo_rvc.py": "RVC and final render",
+            "subVideo_vietNeu.py": "VieNeu and final render",
+        }
+        step_name = step_names.get(script_name, script_name)
+        task_id = getattr(self._workflow_context, "task_id", None)
+        prefix = log_prefix or (f"[{task_id}]" if task_id else "[PIPELINE]")
+        output_prefix = log_prefix or f"{prefix}[{step_name}]"
+        print(f"{prefix}[STEP] START: {step_name}", flush=True)
+        kwargs.update(stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+        proc = None
         try:
+            proc = subprocess.Popen(command, **kwargs)
+            with self._children_lock:
+                self.children.append(proc)
+                if task_id:
+                    self.children_by_task.setdefault(task_id, []).append(proc)
+            for line in proc.stdout:
+                print(f"{output_prefix} {line.rstrip()}", flush=True)
             return_code = proc.wait()
+            if return_code != 0:
+                raise subprocess.CalledProcessError(return_code, command)
+            elapsed = (time.monotonic() - started) / 60
+            print(f"{prefix}[STEP] DONE: {step_name} ({elapsed:.2f} phút)", flush=True)
+            return return_code
+        except Exception as error:
+            print(f"{prefix}[STEP] FAILED: {step_name}: {error}", flush=True)
+            raise
         finally:
-            if proc in self.children:
-                self.children.remove(proc)
-        if return_code != 0:
-            raise subprocess.CalledProcessError(return_code, command)
-        return return_code
+            if proc is not None:
+                if proc.stdout is not None:
+                    proc.stdout.close()
+                with self._children_lock:
+                    if proc in self.children:
+                        self.children.remove(proc)
+                    if task_id:
+                        task_procs = self.children_by_task.get(task_id, [])
+                        if proc in task_procs:
+                            task_procs.remove(proc)
+                        if not task_procs:
+                            self.children_by_task.pop(task_id, None)
+            elapsed = (time.monotonic() - started) / 60
+            print(f"{prefix}[TIMER] {step_name} -> {elapsed:.2f} phút", flush=True)
 
-    def _run_shared_stt(self, input_path, output_path, device, language, model_size, num_workers):
+    def _run_shared_stt(self, input_path, output_path, device, language, model_size, num_workers,
+                        cancel_event=None):
         """Chạy STT trong process chính để các thread dùng chung một WhisperModel."""
         from stt import process_video
 
-        success = process_video(
-            input_path,
-            output_path,
-            device=device,
-            language=language,
-            model_size=model_size,
-            num_workers=num_workers,
-        )
-        if not success:
-            raise RuntimeError(f"Whisper STT thất bại: {input_path}")
+        task_id = getattr(self._workflow_context, "task_id", None)
+        prefix = f"[{task_id}][TEXT]" if task_id else "[TEXT]"
+        started = time.monotonic()
+        print(f"{prefix}[STEP] START: Whisper STT", flush=True)
+        try:
+            success = process_video(
+                input_path,
+                output_path,
+                device=device,
+                language=language,
+                model_size=model_size,
+                num_workers=num_workers,
+                cancel_event=cancel_event,
+            )
+            if not success:
+                raise RuntimeError(f"Whisper STT thất bại: {input_path}")
+            elapsed = (time.monotonic() - started) / 60
+            print(f"{prefix}[STEP] DONE: Whisper STT ({elapsed:.2f} phút)", flush=True)
+        except Exception as error:
+            print(f"{prefix}[STEP] FAILED: Whisper STT: {error}", flush=True)
+            raise
 
     # === J2DOWNLOAD ===
     def _get_j2download_site(self, url):
@@ -694,6 +781,7 @@ class MainController:
             "preprocessed_video.mp4", "cleaned_video.mp4", "cleaned_video.part.mp4",
         ],
         "png_overlay": ["overlayed_video.mp4", "overlayed_video.mp4.part.mp4"],
+        "blur": ["blurred_video.mp4", "blurred_video.mp4.part.mp4"],
         "render": [
             "subbed_temp.mp4", "subbed_temp.mp4.part.mp4",
             "rvc_internal_result.mp4", "combined_voice_final.wav",
@@ -702,9 +790,13 @@ class MainController:
         ],
     }
 
-    def _delete_stage_artifacts(self, task_dir, stages):
+    def _delete_stage_artifacts(self, task_dir, stages, preserve_tts=False):
         for stage in stages:
             for name in self.STAGE_ARTIFACTS.get(stage, []):
+                if preserve_tts and stage == "render" and name in {
+                    "combined_voice_final.wav", "raw_tmp_audio", "rvc_tmp_audio",
+                }:
+                    continue
                 path = os.path.join(task_dir, name)
                 try:
                     if os.path.isdir(path):
@@ -754,9 +846,18 @@ class MainController:
         if not lock.acquire():
             print(f"[{task_id}] Task dang duoc xu ly boi tien trinh khac -> bo qua.")
             return None
+        previous_task_id = getattr(self._workflow_context, "task_id", None)
+        self._workflow_context.task_id = task_id
         try:
             return self._execute_workflow_inner(*args, **kwargs)
         finally:
+            if previous_task_id is None:
+                try:
+                    del self._workflow_context.task_id
+                except AttributeError:
+                    pass
+            else:
+                self._workflow_context.task_id = previous_task_id
             lock.release()
 
     def _execute_workflow_inner(self, VideoUrl, VoiceType, RvcModel, AudioMode, BlurSub, BgmFile, MoodStyle, TaskId,
@@ -773,7 +874,9 @@ class MainController:
                         Brightness=0, CutStart=0, CutEnd=0,
                         EnablePngOverlay=False, PngPath=None, PngPosX=50, PngPosY=10, PngAnchor="center",
                         PngWidthPercent=40, PngStartTime=0, PngEndTime=0, PngFullVideo=False,
-                        HasSubtitle=True, SttWorkers=1, ConfigFingerprint=None):
+                        HasSubtitle=True, SttWorkers=1, ConfigFingerprint=None,
+                        ProcessingMode="auto", ParallelSafe=True,
+                        OutputFingerprint=None, ConfigValues=None):
 
         TaskDir = os.path.join(self.BaseDir, "Tasks", f"Task_{TaskId}")
         os.makedirs(TaskDir, exist_ok=True)
@@ -783,6 +886,7 @@ class MainController:
         CleanedVideo = os.path.join(TaskDir, "cleaned_video.mp4")
         PreprocessedVideo = os.path.join(TaskDir, "preprocessed_video.mp4")
         OverlayedVideo = os.path.join(TaskDir, "overlayed_video.mp4")
+        BlurredVideo = os.path.join(TaskDir, "blurred_video.mp4")
         SttPath = os.path.join(TaskDir, "stt_raw.txt")
         TransPath = os.path.join(TaskDir, "translated.txt")
         FilteredPath = os.path.join(TaskDir, "filtered.txt")
@@ -798,9 +902,14 @@ class MainController:
             source_for_fp = None
         source_id = source_identity(source_for_fp) if source_for_fp else {}
         config_fp = ConfigFingerprint or ""
+        output_fp = OutputFingerprint or config_fp
+        config_values = ConfigValues or {}
+        requested_mode = ProcessingMode if ProcessingMode in {"auto", "safe", "merged"} else "auto"
+        tts_prefetch_executor = None
+        tts_prefetch_future = None
 
         try:
-            if self._final_output_done(FinalOutput, config_fp, source_id):
+            if self._final_output_done(FinalOutput, output_fp, source_id):
                 print(f"[{TaskId}] RESUME: final output da hoan tat.")
                 shutil.rmtree(TaskDir)
                 return FinalOutput
@@ -810,13 +919,36 @@ class MainController:
                 # TaskDir từ bản cũ (chưa có progress.json): KHÔNG xoá, để các
                 # stage bên dưới tự nhận artifact hợp lệ qua _stage_ready().
                 progress = empty_progress(TaskId, config_fp, source_id)
+                progress["config_values"] = config_values
                 save_progress(TaskDir, progress)
-            elif not fingerprint_matches(progress, config_fp, source_id):
-                print(f"[{TaskId}] Fingerprint thay doi -> xu ly lai task tu dau.")
-                shutil.rmtree(TaskDir)
-                os.makedirs(TaskDir, exist_ok=True)
-                progress = empty_progress(TaskId, config_fp, source_id)
-                save_progress(TaskDir, progress)
+            else:
+                old_values = progress.get("config_values")
+                changed_video_stage = get_changed_video_stage(old_values, config_values)
+                old_source = (progress.get("fingerprint") or {}).get("source") or {}
+                changed_keys = {
+                    key for stage, values in (config_values or {}).items()
+                    for key, value in values.items()
+                    if (old_values or {}).get(stage, {}).get(key) != value
+                }
+                stage_only_change = (
+                    changed_video_stage and changed_keys
+                    and changed_keys.issubset(STAGE_ONLY_FINGERPRINT_KEYS)
+                    and (not source_id or not old_source or old_source == source_id)
+                )
+                if stage_only_change:
+                    print(f"[{TaskId}] Tham so video thay doi -> reset tu stage {changed_video_stage}.")
+                    reset_stages = reset_from(progress, changed_video_stage)
+                    self._delete_stage_artifacts(TaskDir, reset_stages, preserve_tts=True)
+                    progress.setdefault("fingerprint", {})["config"] = config_fp
+                    progress["config_values"] = config_values
+                    save_progress(TaskDir, progress)
+                elif not fingerprint_matches(progress, config_fp, source_id):
+                    print(f"[{TaskId}] Fingerprint thay doi -> xu ly lai task tu dau.")
+                    shutil.rmtree(TaskDir)
+                    os.makedirs(TaskDir, exist_ok=True)
+                    progress = empty_progress(TaskId, config_fp, source_id)
+                    progress["config_values"] = config_values
+                    save_progress(TaskDir, progress)
 
             # Có thể app đã dừng sau khi render xong nhưng trước khi move file.
             # subbed_temp hợp lệ chính là tài nguyên cuối nên không cần chạy lại
@@ -826,7 +958,7 @@ class MainController:
                 if os.path.exists(FinalOutput):
                     os.remove(FinalOutput)
                 os.replace(SubbedTemp, FinalOutput)
-                self._write_final_meta(FinalOutput, TaskId, config_fp, source_id)
+                self._write_final_meta(FinalOutput, TaskId, output_fp, source_id)
                 if not self._video_ready(FinalOutput):
                     raise Exception("Video render da thu hoi nhung khong hop le.")
                 shutil.rmtree(TaskDir)
@@ -860,37 +992,201 @@ class MainController:
             # Ghi lại danh tính nguồn thật (lần đầu có thể chưa có SourceVideo).
             source_id = source_identity(SourceVideo)
             progress.setdefault("fingerprint", {})["source"] = source_id
+            selected_mode = requested_mode
+            if requested_mode == "auto":
+                duration = get_video_duration(SourceVideo)
+                selected_mode = choose_processing_mode(requested_mode, duration)
+                print(f"[{TaskId}] Processing mode {selected_mode}: {duration:.2f}s {'>' if duration > MERGE_THRESHOLD_SECONDS else '<='} {MERGE_THRESHOLD_SECONDS}s threshold.")
+            else:
+                print(f"[{TaskId}] Processing mode {selected_mode}: explicitly selected.")
+            if voice_requires_safe_fallback(selected_mode, VoiceType):
+                print(f"[{TaskId}] WARNING: merged rendering is not supported for {VoiceType}; falling back to safe pipeline.")
+                selected_mode = "safe"
+            previous_mode = progress.get("processing_mode")
+            if previous_mode and previous_mode != selected_mode:
+                print(f"[{TaskId}] Mode changed {previous_mode}->{selected_mode}; reset video stages only.")
+                reset_stages = reset_from(progress, "preprocess")
+                self._delete_stage_artifacts(TaskDir, reset_stages, preserve_tts=True)
+            progress["processing_mode"] = selected_mode
             save_progress(TaskDir, progress)
+
+            video_executor = None
+            preprocess_future = None
+            video_branch_cancel_event = threading.Event()
+            if selected_mode == "safe" and ParallelSafe:
+                video_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="video-branch")
+                def run_preprocess_branch():
+                    previous_task_id = getattr(self._workflow_context, "task_id", None)
+                    self._workflow_context.task_id = TaskId
+                    try:
+                        return run_preprocess_branch_inner()
+                    finally:
+                        if previous_task_id is None:
+                            try:
+                                del self._workflow_context.task_id
+                            except AttributeError:
+                                pass
+                        else:
+                            self._workflow_context.task_id = previous_task_id
+
+                def run_preprocess_branch_inner():
+                    branch_progress = load_progress(TaskDir) or empty_progress(TaskId, config_fp, source_id)
+                    if not self._stage_ready(branch_progress, "preprocess", TaskDir, PreprocessedVideo, self._video_ready):
+                        if self._video_ready(CleanedVideo):
+                            os.replace(CleanedVideo, PreprocessedVideo)
+                        else:
+                            print(f"[{TaskId}][VIDEO] Preprocess song song voi nhanh chu.")
+                            shutil.copy2(SourceVideo, OriginalVideo)
+                            cmd = ["python", "pre_process_video.py", "--task_dir", TaskDir,
+                                   "--mode", AudioMode.lower(), "--speed", str(Speed), "--fps", str(Fps),
+                                   "--quality", Quality, "--device", RenderDevice,
+                                   "--brightness", str(Brightness), "--cut_start", str(CutStart),
+                                   "--cut_end", str(CutEnd)]
+                            if BgmFile:
+                                cmd.extend(["--bgm", BgmFile])
+                            self._run_process(cmd, log_prefix=f"[{TaskId}][VIDEO]")
+                            if not self._video_ready(CleanedVideo):
+                                raise RuntimeError("Video branch: preprocess output invalid")
+                            os.replace(CleanedVideo, PreprocessedVideo)
+                        mark_done(branch_progress, "preprocess", file="preprocessed_video.mp4")
+                        save_progress(TaskDir, branch_progress)
+
+                    if EnablePngOverlay and PngPath and os.path.exists(PngPath):
+                        branch_progress = self._reload_progress(TaskDir, branch_progress)
+                        if not self._stage_ready(branch_progress, "png_overlay", TaskDir, OverlayedVideo, self._video_ready):
+                            png_cmd = ["python", "subVideo_png_overlay.py", "--input", PreprocessedVideo,
+                                       "--output", OverlayedVideo, "--png", PngPath,
+                                       "--pos_x", str(PngPosX), "--pos_y", str(PngPosY),
+                                       "--anchor", PngAnchor, "--width_percent", str(PngWidthPercent),
+                                       "--start_time", str(PngStartTime), "--end_time", str(PngEndTime)]
+                            if PngFullVideo:
+                                png_cmd.append("--full_video")
+                            self._run_process(png_cmd, log_prefix=f"[{TaskId}][VIDEO]")
+                            if not self._video_ready(OverlayedVideo):
+                                raise RuntimeError("Video branch: PNG overlay output invalid")
+                            mark_done(branch_progress, "png_overlay", file="overlayed_video.mp4")
+                            save_progress(TaskDir, branch_progress)
+                        blur_source_path = OverlayedVideo
+                    else:
+                        branch_progress = self._reload_progress(TaskDir, branch_progress)
+                        if not stage_done(branch_progress, "png_overlay"):
+                            mark_done(branch_progress, "png_overlay", skipped=True)
+                            save_progress(TaskDir, branch_progress)
+                        blur_source_path = PreprocessedVideo
+
+                    branch_progress = self._reload_progress(TaskDir, branch_progress)
+                    if BlurSub:
+                        if not self._stage_ready(branch_progress, "blur", TaskDir, BlurredVideo, self._video_ready):
+                            self._run_process(["python", "apply_video_blur.py", "--input", blur_source_path,
+                                               "--output", BlurredVideo, "--start", str(BlurStartPercent),
+                                               "--end", str(BlurEndPercent), "--intensity", str(BlurIntensity),
+                                               "--quality", Quality, "--device", RenderDevice],
+                                              log_prefix=f"[{TaskId}][VIDEO]")
+                            if not self._video_ready(BlurredVideo):
+                                raise RuntimeError("Video branch: blur output invalid")
+                            mark_done(branch_progress, "blur", file="blurred_video.mp4")
+                            save_progress(TaskDir, branch_progress)
+                        shutil.copy2(BlurredVideo, OriginalVideo)
+                    else:
+                        if not stage_done(branch_progress, "blur"):
+                            mark_done(branch_progress, "blur", skipped=True)
+                            save_progress(TaskDir, branch_progress)
+                        shutil.copy2(blur_source_path, OriginalVideo)
+                preprocess_future = video_executor.submit(run_preprocess_branch)
+                def stop_video_failure(future):
+                    exc = future.exception()
+                    if exc is not None:
+                        print(f"[{TaskId}][VIDEO] Branch failed: {exc}; stopping child processes.")
+                        video_branch_cancel_event.set()
+                        self.terminate_children(TaskId)
+                preprocess_future.add_done_callback(stop_video_failure)
+
+            def check_video_branch():
+                if preprocess_future is not None and preprocess_future.done():
+                    try:
+                        preprocess_future.result()
+                    except Exception as exc:
+                        raise RuntimeError(f"Video branch failed: {exc}") from exc
 
             # --- B1: STT ---
             if self._stage_ready(progress, "stt", TaskDir, SttPath, self._text_ready):
                 print(f"[{TaskId}] RESUME B1: bo qua STT, da co stt_raw.txt.")
             else:
-                print(f"[{TaskId}] STT (Device: {SttDevice}, Model: {SttModel}, Lang: {SourceLang})...")
-                self._run_shared_stt(
-                    SourceVideo,
-                    SttPath,
-                    device=SttDevice,
-                    language=SourceLang,
-                    model_size=SttModel,
-                    num_workers=SttWorkers,
-                )
+                print(f"[{TaskId}][TEXT] STT (Device: {SttDevice}, Model: {SttModel}, Lang: {SourceLang})...")
+                stt_started = time.monotonic()
+                try:
+                    self._run_shared_stt(
+                        SourceVideo,
+                        SttPath,
+                        device=SttDevice,
+                        language=SourceLang,
+                        model_size=SttModel,
+                        num_workers=SttWorkers,
+                        cancel_event=(video_branch_cancel_event if video_executor is not None else None),
+                    )
+                except Exception:
+                    check_video_branch()
+                    raise
+                print(f"[{TaskId}][TEXT][TIMER] STT -> {(time.monotonic() - stt_started) / 60:.2f} phút")
                 if not self._text_ready(SttPath):
                     raise Exception("STT khong tao duoc stt_raw.txt hop le.")
                 with open(SttPath, "r", encoding="utf-8") as f:
                     line_count = sum(1 for line in f if line.strip())
                 mark_done(progress, "stt", file="stt_raw.txt", lines=line_count)
                 save_progress(TaskDir, progress)
+            check_video_branch()
 
             # --- B2: Dich & Filter ---
             if TransEngine == "GEMINI":
                 if self._stage_ready(progress, "translate", TaskDir, FilteredPath, self._text_ready):
                     print(f"[{TaskId}] RESUME B2: bo qua Gemini + Filter.")
                 else:
-                    print(f"[{TaskId}] Gemini + Filter...")
+                    print(f"[{TaskId}][TEXT] Gemini + Filter...")
+                    if selected_mode == "merged" and VoiceType not in {"RVC", "VIENEU"}:
+                        tts_prefetch_executor = ThreadPoolExecutor(
+                            max_workers=1, thread_name_prefix=f"tts-prefetch-{TaskId}"
+                        )
+
+                        def run_translation_tts_prefetch():
+                            previous_task_id = getattr(self._workflow_context, "task_id", None)
+                            self._workflow_context.task_id = TaskId
+                            try:
+                                self._run_process([
+                                    "python", "subVideo_gg.py", "--task_dir", TaskDir,
+                                    "--progress", ProgressPath,
+                                    "--tts_engine", VoiceType, "--f0_key", str(F0Key),
+                                    "--voice_rate", str(VoiceRate), "--gtts_rate", str(GttsRate),
+                                    "--dvoice_rate", str(DVoiceRate), "--edge_rate", str(EdgeRate),
+                                    "--neutral_voice", NeutralVoiceId, "--edge_voice", EdgeVoiceId,
+                                    "--tiktok_voice", TikTokVoice,
+                                    "--prefetch_translation_chunks",
+                                ], log_prefix=f"[{TaskId}][TTS_PREFETCH]")
+                            finally:
+                                if previous_task_id is None:
+                                    try:
+                                        del self._workflow_context.task_id
+                                    except AttributeError:
+                                        pass
+                                else:
+                                    self._workflow_context.task_id = previous_task_id
+
+                        tts_prefetch_future = tts_prefetch_executor.submit(
+                            run_translation_tts_prefetch
+                        )
                     self._run_process(["python", "gemini_trans.py", "--input", SttPath,
                                        "--output", FilteredPath, "--mood", MoodStyle, "--lang", SourceLang,
-                                       "--progress", ProgressPath])
+                                       "--progress", ProgressPath], log_prefix=f"[{TaskId}][TEXT]")
+                    if tts_prefetch_future is not None:
+                        try:
+                            tts_prefetch_future.result()
+                        except Exception as prefetch_error:
+                            print(
+                                f"[{TaskId}][TTS_PREFETCH] Prefetch thất bại, "
+                                f"render sẽ tự tạo các audio còn thiếu: {prefetch_error}"
+                            )
+                        tts_prefetch_executor.shutdown(wait=True)
+                        tts_prefetch_executor = None
+                        tts_prefetch_future = None
                     if not self._text_ready(FilteredPath):
                         raise Exception("Gemini khong tao duoc filtered.txt hop le.")
                     progress = self._reload_progress(TaskDir, progress)
@@ -905,7 +1201,7 @@ class MainController:
                 if self._stage_ready(progress, "translate", TaskDir, TransPath, self._file_ready):
                     print(f"[{TaskId}] RESUME B2a: bo qua dich, da co translated.txt.")
                 else:
-                    print(f"[{TaskId}] Dich phu de...")
+                    print(f"[{TaskId}][TEXT] Dich phu de...")
                     self.HandleSmartTranslation(SttPath, TransPath, TaskId)
                     if not self._file_ready(TransPath):
                         raise Exception("Dich khong tao duoc translated.txt.")
@@ -916,9 +1212,10 @@ class MainController:
                 if self._stage_ready(progress, "filter", TaskDir, FilteredPath, self._text_ready):
                     print(f"[{TaskId}] RESUME B2b: bo qua filter.")
                 else:
-                    print(f"[{TaskId}] Filter phu de...")
+                    print(f"[{TaskId}][TEXT] Filter phu de...")
                     self._run_process(["python", "filter.py", "--input", TransPath,
-                                       "--output", FilteredPath, "--mood", MoodStyle])
+                                       "--output", FilteredPath, "--mood", MoodStyle],
+                                      log_prefix=f"[{TaskId}][TEXT]")
                     if self._text_ready(FilteredPath):
                         progress = self._reload_progress(TaskDir, progress)
                         mark_done(progress, "filter", skipped=False)
@@ -927,9 +1224,21 @@ class MainController:
                     SubToRender = FilteredPath
                 else:
                     SubToRender = TransPath
+            check_video_branch()
 
             # --- B3: Preprocess ---
-            if self._stage_ready(progress, "preprocess", TaskDir, PreprocessedVideo, self._video_ready):
+            if preprocess_future is not None:
+                try:
+                    preprocess_future.result()
+                except Exception as exc:
+                    self.terminate_children(TaskId)
+                    raise RuntimeError(f"Video branch failed: {exc}") from exc
+                finally:
+                    video_executor.shutdown(wait=True)
+                    video_executor = None
+            if selected_mode == "merged":
+                print(f"[{TaskId}] Merged mode: preprocess folded into final FFmpeg encode.")
+            elif self._stage_ready(progress, "preprocess", TaskDir, PreprocessedVideo, self._video_ready):
                 print(f"[{TaskId}] RESUME B3: bo qua preprocess.")
             else:
                 if self._video_ready(CleanedVideo):
@@ -961,10 +1270,13 @@ class MainController:
                 mark_done(progress, "preprocess", file="preprocessed_video.mp4")
                 save_progress(TaskDir, progress)
 
-            shutil.copy2(PreprocessedVideo, OriginalVideo)
+            # The parallel video branch has already prepared OriginalVideo
+            # from its final artifact. Avoid copying the full video again.
+            if preprocess_future is None and selected_mode != "merged":
+                shutil.copy2(PreprocessedVideo, OriginalVideo)
 
             # --- B3.5: PNG Overlay ---
-            if EnablePngOverlay and PngPath and os.path.exists(PngPath):
+            if selected_mode != "merged" and EnablePngOverlay and PngPath and os.path.exists(PngPath):
                 if self._stage_ready(progress, "png_overlay", TaskDir, OverlayedVideo, self._video_ready):
                     print(f"[{TaskId}] RESUME B3.5: bo qua PNG overlay.")
                 else:
@@ -984,10 +1296,34 @@ class MainController:
                         raise Exception("PNG overlay khong tao duoc video hop le.")
                     mark_done(progress, "png_overlay", file="overlayed_video.mp4")
                     save_progress(TaskDir, progress)
-                shutil.copy2(OverlayedVideo, OriginalVideo)
-            else:
+                if preprocess_future is None:
+                    shutil.copy2(OverlayedVideo, OriginalVideo)
+            elif selected_mode != "merged":
                 if not stage_done(progress, "png_overlay"):
                     mark_done(progress, "png_overlay", skipped=True)
+                    save_progress(TaskDir, progress)
+
+            # Safe mode computes the blur band as part of the resumable video branch.
+            if selected_mode == "safe" and BlurSub:
+                blur_source = OverlayedVideo if self._video_ready(OverlayedVideo) else PreprocessedVideo
+                if self._stage_ready(progress, "blur", TaskDir, BlurredVideo, self._video_ready):
+                    print(f"[{TaskId}] RESUME: bo qua blur stage.")
+                else:
+                    self._run_process([
+                        "python", "apply_video_blur.py", "--input", blur_source,
+                        "--output", BlurredVideo, "--start", str(BlurStartPercent),
+                        "--end", str(BlurEndPercent), "--intensity", str(BlurIntensity),
+                        "--quality", Quality, "--device", RenderDevice,
+                    ])
+                    if not self._video_ready(BlurredVideo):
+                        raise Exception("Blur stage khong tao duoc video hop le.")
+                    mark_done(progress, "blur", file="blurred_video.mp4")
+                    save_progress(TaskDir, progress)
+                if preprocess_future is None:
+                    shutil.copy2(BlurredVideo, OriginalVideo)
+            elif selected_mode != "merged":
+                if not stage_done(progress, "blur"):
+                    mark_done(progress, "blur", skipped=True)
                     save_progress(TaskDir, progress)
 
             # --- B4: Render ---
@@ -1026,6 +1362,25 @@ class MainController:
                     "--has_subtitle", str(HasSubtitle)
                 ]
 
+                if selected_mode == "merged":
+                    render_cmd.extend([
+                        "--merged_source", SourceVideo,
+                        "--cut_start", str(CutStart), "--cut_end", str(CutEnd),
+                        "--brightness", str(Brightness), "--audio_mode", AudioMode.lower(),
+                        "--fps", str(Fps),
+                    ])
+                    if EnablePngOverlay and PngPath and os.path.exists(PngPath):
+                        render_cmd.extend([
+                            "--png", PngPath, "--png_pos_x", str(PngPosX),
+                            "--png_pos_y", str(PngPosY),
+                            "--png_anchor", PngAnchor,
+                            "--png_width_percent", str(PngWidthPercent),
+                            "--png_start_time", str(PngStartTime),
+                            "--png_end_time", str(PngEndTime),
+                        ])
+                        if PngFullVideo:
+                            render_cmd.append("--png_full_video")
+
                 if VoiceType == "RVC":
                     render_cmd.extend(["--model", RvcModel, "--device", RvcDevice,
                                        "--base_tts", RvcBase, "--rvc_mode", RvcMode,
@@ -1042,7 +1397,7 @@ class MainController:
 
                 if BgmFile:
                     render_cmd.extend(["--bgm", BgmFile])
-                if BlurSub:
+                if BlurSub and selected_mode != "safe":
                     render_cmd.append("--blur")
 
                 self._run_process(render_cmd)
@@ -1057,13 +1412,23 @@ class MainController:
             os.replace(SubbedTemp, FinalOutput)
             if not self._video_ready(FinalOutput):
                 raise Exception("Final output khong hop le.")
-            self._write_final_meta(FinalOutput, TaskId, config_fp, source_id)
+            self._write_final_meta(FinalOutput, TaskId, output_fp, source_id)
 
             print(f"[{TaskId}] THANH CONG. Don dep tai nguyen task...")
             shutil.rmtree(TaskDir)
             return FinalOutput
 
         except Exception as e:
+            if tts_prefetch_executor is not None:
+                if tts_prefetch_future is not None:
+                    tts_prefetch_future.cancel()
+                self.terminate_children(TaskId)
+                tts_prefetch_executor.shutdown(wait=False, cancel_futures=True)
+            if 'video_executor' in locals() and video_executor is not None:
+                if 'preprocess_future' in locals() and preprocess_future is not None:
+                    preprocess_future.cancel()
+                self.terminate_children(TaskId)
+                video_executor.shutdown(wait=False, cancel_futures=True)
             print(f"[{TaskId}] LOI HETHONG: {str(e)}")
             print(f"[{TaskId}] Giu lai tai nguyen de resume: {TaskDir}")
             return None

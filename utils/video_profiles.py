@@ -1,6 +1,8 @@
 """Cấu hình vị trí subtitle & blur theo tỷ lệ video và loại video - Hỗ trợ blur %, aspect ratio tùy chọn, font, màu chữ"""
 import json
 import os
+import hashlib
+import random
 
 # === Định nghĩa vị trí subtitle chi tiết ===
 # alignment: 1=dưới trái, 2=dưới giữa, 3=dưới phải
@@ -39,6 +41,22 @@ def detect_aspect_ratio(width, height):
             return "9:16"
 
 
+def get_preprocess_color_params(video_path):
+    """Return stable contrast/saturation values shared by safe and merged modes."""
+    stat = os.stat(video_path)
+    seed_text = f"{stat.st_size}:{stat.st_mtime_ns}"
+    seed = int.from_bytes(hashlib.sha256(seed_text.encode("ascii")).digest()[:8], "big")
+    rng = random.Random(seed)
+    return round(rng.uniform(1.02, 1.08), 2), round(rng.uniform(1.03, 1.10), 2)
+
+
+def get_png_overlay_position_expr(anchor="center", pos_x=50, pos_y=10):
+    """Build FFmpeg overlay coordinates using the selected anchor semantics."""
+    if anchor == "top_left":
+        return f"W*{pos_x}/100", f"H*{pos_y}/100"
+    return f"(W-w)*{pos_x}/100", f"(H-h)*{pos_y}/100"
+
+
 def get_blur_filter_params(blur_start_percent=80, blur_end_percent=95, blur_intensity=10):
     """Tính tham số blur dựa trên % bắt đầu và % kết thúc
 
@@ -53,14 +71,15 @@ def get_blur_filter_params(blur_start_percent=80, blur_end_percent=95, blur_inte
     blur_h = f"ih*{(blur_end_percent - blur_start_percent)/100}"
     blur_y = f"ih*{blur_start_percent/100}"
 
-    # boxblur giới hạn chroma radius <= 15, luma radius không giới hạn
-    # Dùng cú pháp boxblur=luma_radius:chroma_radius để set riêng, cap chroma ở 15
-    chroma_radius = min(blur_intensity, 15)
+    # Syntax is luma_radius:luma_power:chroma_radius:chroma_power.
+    # Keep the requested intensity as both radius and power; cap only chroma
+    # radius because 4:2:0 chroma planes are smaller.
+    chroma_radius = min(blur_intensity, 9)
     
     return {
         "crop": f"iw:{blur_h}:0:{blur_y}",
         "overlay": f"0:H*{blur_start_percent/100}",
-        "blur": f"boxblur={blur_intensity}:{chroma_radius}"
+        "blur": f"boxblur={blur_intensity}:{blur_intensity}:{chroma_radius}:{blur_intensity}"
     }
 
 

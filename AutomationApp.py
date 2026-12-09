@@ -16,12 +16,15 @@ from PyQt6.QtWidgets import (
     QProgressBar, QTextEdit, QFileDialog, QDialog, QListWidget,
     QColorDialog, QTabWidget, QFrame, QScrollArea, QSizePolicy
 )
-from PyQt6.QtGui import QColor, QPainter, QBrush, QPen, QFont, QIcon, QPixmap
+from PyQt6.QtGui import QColor, QPainter, QBrush, QPen, QFont, QIcon, QPixmap, QShortcut, QKeySequence
 from PyQt6.QtCore import QThread, pyqtSignal, Qt, QRect, QSize
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from MainController import MainController
-from utils.task_progress import fingerprint_config, source_identity
+from utils.task_progress import (
+    fingerprint_config, source_identity, stage_fingerprint_values,
+    STAGE_ONLY_FINGERPRINT_KEYS,
+)
 
 
 CONFIG_FILE = "automation_config.json"
@@ -364,6 +367,11 @@ class AutomationWorker(QThread):
     def stop(self):
         self._stop_event.set()
 
+    def _log(self, message):
+        """Write worker progress to the terminal and the UI log pane."""
+        print(message, flush=True)
+        self.LogSignal.emit(message)
+
     def _task_is_complete(self, task_id, source_path):
         """Output cuối đã xong và đúng config hiện tại hay chưa."""
         final_name = os.path.join(self.controller.OutputDir, f"{task_id}.mp4")
@@ -389,7 +397,9 @@ class AutomationWorker(QThread):
     def process_one_video(self, task_id, local_path):
         cfg = self.config
         config_fp = fingerprint_config(cfg)
+        resume_fp = fingerprint_config(cfg, exclude_keys=STAGE_ONLY_FINGERPRINT_KEYS)
         try:
+            self._log(f"[{task_id}][WORKFLOW] Bắt đầu xử lý video")
             result_path = self.controller.ExecuteWorkflow(
                 VideoUrl=local_path,
                 VoiceType=cfg['voice_type'],
@@ -414,6 +424,8 @@ class AutomationWorker(QThread):
                 EdgeVoiceId=cfg['edge_voice'],
                 SttModel=cfg['stt_model'],
                 Quality=cfg['quality'],
+                ProcessingMode=cfg.get('processing_mode', 'auto'),
+                ParallelSafe=cfg.get('parallel_safe', True),
                 RenderDevice=cfg['render_device'],
                 RvcMode=cfg['rvc_mode'],
                 SttDevice=cfg.get('stt_device', 'cuda'),
@@ -444,7 +456,9 @@ class AutomationWorker(QThread):
                 PngEndTime=cfg.get('png_end_time', 0),
                 PngFullVideo=cfg.get('png_full_video', False),
                 HasSubtitle=cfg.get('has_subtitle', True),
-                ConfigFingerprint=config_fp,
+                ConfigFingerprint=resume_fp,
+                OutputFingerprint=config_fp,
+                ConfigValues=stage_fingerprint_values(cfg),
             )
             if result_path and os.path.exists(result_path):
                 final_name = os.path.join(self.controller.OutputDir, f"{task_id}.mp4")
@@ -457,13 +471,13 @@ class AutomationWorker(QThread):
                 os.replace(result_path, final_name)
                 if os.path.exists(result_meta):
                     os.replace(result_meta, final_meta)
-                self.LogSignal.emit(f"OK {task_id} -> {final_name}")
+                self._log(f"OK {task_id} -> {final_name}")
                 return True
             else:
-                self.LogSignal.emit(f"FAIL {task_id}")
+                self._log(f"FAIL {task_id}")
                 return False
         except Exception as e:
-            self.LogSignal.emit(f"ERROR {task_id}: {str(e)}")
+            self._log(f"ERROR {task_id}: {str(e)}")
             return False
 
     def run(self):
@@ -477,14 +491,14 @@ class AutomationWorker(QThread):
         download_dir = os.path.join(self.controller.BaseDir, "downloaded_videos")
         os.makedirs(download_dir, exist_ok=True)
 
-        self.LogSignal.emit(f"Đọc file: {file_path} ({total} URLs)")
-        self.LogSignal.emit(f"=== GIAI ĐOẠN 1: Kiểm tra {total} video (local/online) ===")
+        self._log(f"Đọc file: {file_path} ({total} URLs)")
+        self._log(f"=== GIAI ĐOẠN 1: Kiểm tra {total} video (local/online) ===")
 
         downloaded = []
         skipped_done = 0
         for i, url in enumerate(urls):
             if self._stop_event.is_set():
-                self.LogSignal.emit("Đã yêu cầu dừng, không nhận thêm task mới.")
+                self._log("Đã yêu cầu dừng, không nhận thêm task mới.")
                 break
 
             task_id = f"tap{cfg['start_index'] + i}"
@@ -492,34 +506,34 @@ class AutomationWorker(QThread):
 
             # Task đã hoàn tất với đúng config hiện tại -> bỏ qua hẳn.
             if self._task_is_complete(task_id, out_path if os.path.exists(out_path) else None):
-                self.LogSignal.emit(f"[{i+1}/{total}] Bỏ qua {task_id} (đã hoàn tất)")
+                self._log(f"[{i+1}/{total}] Bỏ qua {task_id} (đã hoàn tất)")
                 skipped_done += 1
                 continue
 
             if os.path.exists(out_path):
                 if not self.controller._video_ready(out_path):
-                    self.LogSignal.emit(f"[{i+1}/{total}] {task_id}: file tải dở/hỏng -> tải lại")
+                    self._log(f"[{i+1}/{total}] {task_id}: file tải dở/hỏng -> tải lại")
                     try:
                         os.remove(out_path)
                     except OSError:
                         pass
                 else:
-                    self.LogSignal.emit(f"[{i+1}/{total}] Bỏ qua {task_id} (đã có trong download_dir)")
+                    self._log(f"[{i+1}/{total}] Bỏ qua {task_id} (đã có trong download_dir)")
                     downloaded.append((task_id, out_path))
                     continue
 
             if os.path.exists(url):
-                self.LogSignal.emit(f"[{i+1}/{total}] Copy local {task_id}: {url}")
+                self._log(f"[{i+1}/{total}] Copy local {task_id}: {url}")
                 tmp_copy = out_path + ".part.mp4"
                 try:
                     shutil.copy2(url, tmp_copy)
                     if not self.controller._video_ready(tmp_copy):
                         raise RuntimeError("video copy khong hop le")
                     os.replace(tmp_copy, out_path)
-                    self.LogSignal.emit(f"[{i+1}/{total}] OK {task_id} (local)")
+                    self._log(f"[{i+1}/{total}] OK {task_id} (local)")
                     downloaded.append((task_id, out_path))
                 except Exception as e:
-                    self.LogSignal.emit(f"[{i+1}/{total}] LỖI copy {task_id}: {e}")
+                    self._log(f"[{i+1}/{total}] LỖI copy {task_id}: {e}")
                     for path in (tmp_copy, out_path):
                         try:
                             os.remove(path)
@@ -527,17 +541,17 @@ class AutomationWorker(QThread):
                             pass
                 continue
 
-            self.LogSignal.emit(f"[{i+1}/{total}] Đang tải {task_id}...")
+            self._log(f"[{i+1}/{total}] Đang tải {task_id}...")
             ok = self.controller.DownloadVideo(url, out_path)
             if ok:
-                self.LogSignal.emit(f"[{i+1}/{total}] OK {task_id}")
+                self._log(f"[{i+1}/{total}] OK {task_id}")
                 downloaded.append((task_id, out_path))
             else:
-                self.LogSignal.emit(f"[{i+1}/{total}] THẤT BẠI {task_id}")
+                self._log(f"[{i+1}/{total}] THẤT BẠI {task_id}")
 
-        self.LogSignal.emit(f"\n=== GIAI ĐOẠN 2: Xử lý {len(downloaded)} video (song song={cfg['max_concurrent']}) ===")
+        self._log(f"\n=== GIAI ĐOẠN 2: Xử lý {len(downloaded)} video (song song={cfg['max_concurrent']}) ===")
         if skipped_done:
-            self.LogSignal.emit(f"Đã bỏ qua {skipped_done} task hoàn tất từ lần chạy trước.")
+            self._log(f"Đã bỏ qua {skipped_done} task hoàn tất từ lần chạy trước.")
         success = skipped_done
         completed = 0
 
@@ -559,312 +573,272 @@ class AutomationWorker(QThread):
 
 
 # ============================================================
-#  DIALOG XEM TRƯỚC VÙNG BLUR
+#  XEM TRƯỚC BỐ CỤC KHUNG HÌNH (PHỤ ĐỀ + BLUR + PNG) - 1 CANVAS DUY NHẤT
 # ============================================================
-class BlurPreviewDialog(QDialog):
-    """Cửa sổ riêng hiển thị preview vùng blur với tỷ lệ video thực tế"""
-    def __init__(self, parent=None):
+class LayoutPreviewCanvas(QWidget):
+    """Canvas gộp: khung video + vùng blur + vị trí phụ đề + ảnh PNG overlay."""
+    def __init__(self, parent=None, ref_canvas=None):
         super().__init__(parent)
-        self.setWindowTitle("Xem trước vùng làm mờ")
-        self.setWindowFlags(self.windowFlags() | Qt.WindowType.WindowStaysOnTopHint)
-        self.setMinimumSize(300, 470)
-        self.setStyleSheet(f"QDialog {{ background:{COLOR_BG}; }}")
+        # ref_canvas: canvas gốc để so tỉ lệ -> chữ/nhãn trong cửa sổ phóng to co giãn theo
+        self._ref_canvas = ref_canvas
+        if ref_canvas is None:
+            self.setMinimumSize(250, 400)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        # --- Blur / phụ đề ---
+        self._blur_on = True
         self._blur_start = 80
         self._blur_end = 95
-        self._aspect = "16:9"
-        self.setup_ui()
-
-    def setup_ui(self):
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(14, 14, 14, 14)
-        layout.setSpacing(8)
-
-        head = QLabel("📺  Xem trước vùng làm mờ")
-        head.setStyleSheet(f"font-size:14px; font-weight:700; color:{COLOR_PRIMARY_DARK};")
-        layout.addWidget(head)
-
-        card = QFrame()
-        card.setStyleSheet(
-            f"QFrame {{ background:{COLOR_CARD}; border:1px solid {COLOR_BORDER}; border-radius:10px; }}")
-        card_lo = QVBoxLayout(card)
-        card_lo.setContentsMargins(6, 6, 6, 6)
-        self.preview = _BlurCanvas(self)
-        card_lo.addWidget(self.preview, 1)
-        layout.addWidget(card, 1)
-
-        info = QHBoxLayout()
-        self.lbl_start = QLabel("Bắt đầu: 80%")
-        self.lbl_end = QLabel("Kết thúc: 95%")
-        self.lbl_aspect = QLabel("Tỷ lệ: 16:9")
-        for lbl in (self.lbl_start, self.lbl_end, self.lbl_aspect):
-            lbl.setStyleSheet(
-                f"background:{COLOR_CARD}; border:1px solid {COLOR_BORDER}; border-radius:6px; "
-                f"padding:4px 8px; color:{COLOR_TEXT}; font-weight:600; font-size:11px;")
-            info.addWidget(lbl)
-        layout.addLayout(info)
-
-    def update_preview(self, start, end, aspect="16:9", font_name="Arial", font_size=32, font_color="#FFD700"):
-        self._blur_start = start
-        self._blur_end = end
-        self._aspect = aspect
-        self.lbl_start.setText(f"Bắt đầu: {start}%")
-        self.lbl_end.setText(f"Kết thúc: {end}%")
-        self.lbl_aspect.setText(f"Tỷ lệ: {aspect}")
-        self.preview.update_blur(start, end, aspect, font_name, font_size, font_color)
-        self.preview.update()
-
-
-class _BlurCanvas(QWidget):
-    """Canvas vẽ preview bên trong dialog"""
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.setMinimumSize(280, 380)
-        self._blur_start = 80
-        self._blur_end = 95
-        self._aspect = "16:9"
+        self._has_sub = True
         self._font_name = "Arial"
         self._font_size = 32
         self._font_color = "#FFD700"
+        # --- PNG ---
+        self._png_on = False
+        self._png_full = False
+        self._png_path = None
+        self._pixmap = None
+        self._pixmap_src = None
+        self._pos_x = 50
+        self._pos_y = 10
+        self._width_percent = 40
+        self._anchor = "center"
+        self._aspect = "16:9"
 
-    def update_blur(self, start, end, aspect="16:9", font_name="Arial", font_size=32, font_color="#FFD700"):
-        self._blur_start = start
-        self._blur_end = end
-        self._aspect = aspect
-        self._font_name = font_name
-        self._font_size = font_size
-        self._font_color = font_color
+    def set_state(self, **kw):
+        for k, v in kw.items():
+            setattr(self, "_" + k, v)
+        # Chỉ nạp lại pixmap khi đường dẫn đổi
+        if self._png_path != self._pixmap_src:
+            self._pixmap_src = self._png_path
+            if self._png_path and os.path.isfile(self._png_path):
+                self._pixmap = QPixmap(self._png_path)
+            else:
+                self._pixmap = None
+        self.update()
+
+    def _font_scale(self):
+        """Hệ số phóng so với canvas gốc (1.0 nếu là canvas gốc)."""
+        ref = self._ref_canvas
+        if ref is None:
+            return 1.0
+        rh = ref._video_rect()[3]
+        vh = self._video_rect()[3]
+        if rh <= 0 or vh <= 0:
+            return 1.0
+        return max(0.6, min(vh / rh, 6.0))
+
+    def _video_rect(self):
+        w, h, margin = self.width(), self.height(), 16
+        vw = w - 2 * margin
+        vh = h - 2 * margin
+        if self._aspect == "9:16":
+            vw = min(vw, int(vh * 9 / 16))
+            vh = int(vw * 16 / 9)
+            if vh > h - 2 * margin:
+                vh = h - 2 * margin
+                vw = int(vh * 9 / 16)
+        else:
+            vh = min(vh, int(vw * 9 / 16))
+            vw = int(vh * 16 / 9)
+            if vw > w - 2 * margin:
+                vw = w - 2 * margin
+                vh = int(vw * 9 / 16)
+        return (w - vw) // 2, (h - vh) // 2, vw, vh
 
     def paintEvent(self, event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
-
-        w = self.width()
-        h = self.height()
-        margin = 20
-
-        vw = w - 2 * margin
-        vh = h - 2 * margin
-
-        if self._aspect == "9:16":
-            vw = min(vw, int(vh * 9 / 16))
-            vh = int(vw * 16 / 9)
-            if vh > h - 2 * margin:
-                vh = h - 2 * margin
-                vw = int(vh * 9 / 16)
-        else:
-            vh = min(vh, int(vw * 9 / 16))
-            vw = int(vh * 16 / 9)
-            if vw > w - 2 * margin:
-                vw = w - 2 * margin
-                vh = int(vw * 9 / 16)
-
-        offset_x = (w - vw) // 2
-        offset_y = (h - vh) // 2
-
-        painter.fillRect(0, 0, w, h, QColor("#161B29"))
-
-        painter.setPen(QPen(QColor("#4AD8C2"), 2))
-        painter.drawRect(offset_x, offset_y, vw, vh)
-
-        painter.fillRect(offset_x + 1, offset_y + 1, vw - 2, vh - 2, QColor(45, 50, 70, 200))
-
-        blur_top = offset_y + int(vh * self._blur_start / 100)
-        blur_h = int(vh * (self._blur_end - self._blur_start) / 100)
-
-        painter.setPen(QPen(QColor("#FF9466"), 1))
-        painter.setBrush(QBrush(QColor(255, 148, 102, 65)))
-        painter.drawRect(offset_x, blur_top, vw, blur_h)
-
-        painter.setPen(QPen(QColor(255, 148, 102, 40), 1))
-        for i in range(0, vw + vh, 12):
-            painter.drawLine(offset_x + i, blur_top, offset_x + i - vw, blur_top + vh)
-
-        demo_text = "Phụ đề mới"
-        preview_size = max(10, self._font_size)
-        fn = self._font_name
-        if fn.lower().endswith('.ttf'):
-            fn = os.path.splitext(os.path.basename(fn))[0]
-        sub_font = QFont(fn, preview_size, QFont.Weight.Bold)
-        painter.setFont(sub_font)
-        painter.setPen(QColor(self._font_color))
-        text_rect = QRect(offset_x + 8, blur_top + (blur_h - preview_size - 4) // 2, vw - 16, preview_size + 8)
-        painter.drawText(text_rect, Qt.AlignmentFlag.AlignCenter, demo_text)
-
-        painter.setPen(QColor("#FF9466"))
-        label_font = QFont("Segoe UI", 8, QFont.Weight.Bold)
-        painter.setFont(label_font)
-        painter.drawText(offset_x + 6, blur_top - 6, f"▲ {self._blur_start}%")
-        painter.drawText(offset_x + 6, blur_top + blur_h + 16, f"▼ {self._blur_end}%")
-
-        arrow_x = offset_x + vw + 5
-        painter.setPen(QPen(QColor("#FF9466"), 1))
-        painter.drawLine(arrow_x, blur_top, arrow_x, blur_top + blur_h)
-        painter.drawLine(arrow_x, blur_top, arrow_x + 4, blur_top + 4)
-        painter.drawLine(arrow_x, blur_top + blur_h, arrow_x + 4, blur_top + blur_h - 4)
-
-        painter.setPen(QColor("#4AD8C2"))
-        header_font = QFont("Segoe UI", 9, QFont.Weight.Bold)
-        painter.setFont(header_font)
-        painter.drawText(offset_x + 8, offset_y + 18, self._aspect)
-
-        painter.setPen(QColor("#9AA3B2"))
-        painter.setFont(QFont("Segoe UI", 8))
-        painter.drawText(w // 2 - 32, offset_y + vh + 28, "khung video")
-
-
-# ============================================================
-#  DIALOG XEM TRƯỚC PNG OVERLAY
-# ============================================================
-class PngOverlayPreviewDialog(QDialog):
-    """Cua so rieng hien thi preview PNG overlay voi ty le video thuc te"""
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.setWindowTitle("Xem trước ảnh PNG")
-        self.setWindowFlags(self.windowFlags() | Qt.WindowType.WindowStaysOnTopHint)
-        self.setMinimumSize(300, 470)
-        self.setStyleSheet(f"QDialog {{ background:{COLOR_BG}; }}")
-        self._pos_x = 50
-        self._pos_y = 10
-        self._width_percent = 40
-        self._anchor = "center"
-        self._aspect = "16:9"
-        self._png_path = None
-        self.setup_ui()
-
-    def setup_ui(self):
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(14, 14, 14, 14)
-        layout.setSpacing(8)
-
-        head = QLabel("🖼️  Xem trước ảnh PNG")
-        head.setStyleSheet(f"font-size:14px; font-weight:700; color:{COLOR_PRIMARY_DARK};")
-        layout.addWidget(head)
-
-        card = QFrame()
-        card.setStyleSheet(
-            f"QFrame {{ background:{COLOR_CARD}; border:1px solid {COLOR_BORDER}; border-radius:10px; }}")
-        card_lo = QVBoxLayout(card)
-        card_lo.setContentsMargins(6, 6, 6, 6)
-        self.preview = _PngOverlayCanvas(self)
-        card_lo.addWidget(self.preview, 1)
-        layout.addWidget(card, 1)
-
-        info = QHBoxLayout()
-        self.lbl_pos = QLabel("Vị trí: 50%, 10%")
-        self.lbl_size = QLabel("Kích thước: 40%")
-        self.lbl_aspect = QLabel("Tỷ lệ: 16:9")
-        for lbl in (self.lbl_pos, self.lbl_size, self.lbl_aspect):
-            lbl.setStyleSheet(
-                f"background:{COLOR_CARD}; border:1px solid {COLOR_BORDER}; border-radius:6px; "
-                f"padding:4px 8px; color:{COLOR_TEXT}; font-weight:600; font-size:11px;")
-            info.addWidget(lbl)
-        layout.addLayout(info)
-
-    def update_preview(self, pos_x, pos_y, width_percent, anchor="center", aspect="16:9", png_path=None):
-        self._pos_x = pos_x
-        self._pos_y = pos_y
-        self._width_percent = width_percent
-        self._anchor = anchor
-        self._aspect = aspect
-        self._png_path = png_path
-        self.lbl_pos.setText(f"Vị trí: {pos_x}%, {pos_y}%")
-        self.lbl_size.setText(f"Kích thước: {width_percent}%")
-        self.lbl_aspect.setText(f"Tỷ lệ: {aspect}")
-        self.preview.update_overlay(pos_x, pos_y, width_percent, anchor, aspect, png_path)
-        self.preview.update()
-
-
-class _PngOverlayCanvas(QWidget):
-    """Canvas ve preview PNG overlay ben trong dialog"""
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.setMinimumSize(280, 380)
-        self._pos_x = 50
-        self._pos_y = 10
-        self._width_percent = 40
-        self._anchor = "center"
-        self._aspect = "16:9"
-        self._png_path = None
-        self._pixmap = None
-
-    def update_overlay(self, pos_x, pos_y, width_percent, anchor="center", aspect="16:9", png_path=None):
-        self._pos_x = pos_x
-        self._pos_y = pos_y
-        self._width_percent = width_percent
-        self._anchor = anchor
-        self._aspect = aspect
-        self._png_path = png_path
-        if png_path and os.path.exists(png_path):
-            self._pixmap = QPixmap(png_path)
-        else:
-            self._pixmap = None
-
-    def paintEvent(self, event):
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
 
-        w = self.width()
-        h = self.height()
-        margin = 20
-
-        vw = w - 2 * margin
-        vh = h - 2 * margin
-
-        if self._aspect == "9:16":
-            vw = min(vw, int(vh * 9 / 16))
-            vh = int(vw * 16 / 9)
-            if vh > h - 2 * margin:
-                vh = h - 2 * margin
-                vw = int(vh * 9 / 16)
-        else:
-            vh = min(vh, int(vw * 9 / 16))
-            vw = int(vh * 16 / 9)
-            if vw > w - 2 * margin:
-                vw = w - 2 * margin
-                vh = int(vw * 9 / 16)
-
-        offset_x = (w - vw) // 2
-        offset_y = (h - vh) // 2
+        w, h = self.width(), self.height()
+        ox, oy, vw, vh = self._video_rect()
+        k = self._font_scale()
 
         painter.fillRect(0, 0, w, h, QColor("#161B29"))
+        painter.fillRect(ox, oy, vw, vh, QColor(45, 50, 70))
 
-        painter.setPen(QPen(QColor("#4AD8C2"), 2))
-        painter.drawRect(offset_x, offset_y, vw, vh)
-        painter.fillRect(offset_x + 1, offset_y + 1, vw - 2, vh - 2, QColor(45, 50, 70, 200))
+        # ---- Vùng blur ----
+        blur_top = oy + int(vh * self._blur_start / 100)
+        blur_h = int(vh * (self._blur_end - self._blur_start) / 100)
+        if self._blur_on:
+            painter.setPen(QPen(QColor("#FF9466"), 1))
+            painter.setBrush(QBrush(QColor(255, 148, 102, 65)))
+            painter.drawRect(ox, blur_top, vw, blur_h)
+            painter.setPen(QPen(QColor(255, 148, 102, 40), 1))
+            painter.setClipRect(ox, blur_top, vw, blur_h)
+            for i in range(0, vw + blur_h, 10):
+                painter.drawLine(ox + i, blur_top, ox + i - blur_h, blur_top + blur_h)
+            painter.setClipping(False)
+        else:
+            painter.setPen(QPen(QColor("#6B7280"), 1, Qt.PenStyle.DashLine))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawRect(ox, blur_top, vw, blur_h)
 
-        # Ve PNG overlay neu co
-        if self._pixmap and not self._pixmap.isNull():
-            # Tinh kich thuoc PNG scaled
-            png_w = int(vw * self._width_percent / 100)
-            scaled = self._pixmap.scaledToWidth(png_w, Qt.TransformationMode.SmoothTransformation)
-            pw = scaled.width()
-            ph = scaled.height()
+        # ---- Phụ đề (nằm trong vùng blur) ----
+        if self._has_sub:
+            preview_size = max(8, min(int(self._font_size * k), max(blur_h - 6, 8)))
+            fn = self._font_name
+            if fn.lower().endswith('.ttf'):
+                fn = os.path.splitext(os.path.basename(fn))[0]
+            painter.setFont(QFont(fn, preview_size, QFont.Weight.Bold))
+            painter.setPen(QColor(self._font_color))
+            painter.drawText(QRect(ox + 6, blur_top, vw - 12, max(blur_h, preview_size + 6)),
+                             Qt.AlignmentFlag.AlignCenter, "Phụ đề mới")
 
-            # Tinh toa do
-            if self._anchor == "top_left":
-                px = offset_x + int((vw - pw) * self._pos_x / 100)
-                py = offset_y + int((vh - ph) * self._pos_y / 100)
+        # ---- PNG overlay ----
+        if self._png_on:
+            if self._pixmap and not self._pixmap.isNull():
+                png_w = max(4, int(vw * self._width_percent / 100))
+                scaled = self._pixmap.scaledToWidth(png_w, Qt.TransformationMode.SmoothTransformation)
+                pw, ph = scaled.width(), scaled.height()
+                if self._anchor == "top_left":
+                    px = ox + int(vw * self._pos_x / 100)
+                    py = oy + int(vh * self._pos_y / 100)
+                else:
+                    px = ox + int((vw - pw) * self._pos_x / 100)
+                    py = oy + int((vh - ph) * self._pos_y / 100)
+                painter.setClipRect(ox, oy, vw, vh)
+                painter.drawPixmap(px, py, scaled)
+                painter.setPen(QPen(QColor("#FFD700"), 1, Qt.PenStyle.DashLine))
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.drawRect(px, py, pw, ph)
+                painter.setClipping(False)
             else:
-                # center
-                px = offset_x + int((vw - pw) * self._pos_x / 100)
-                py = offset_y + int((vh - ph) * self._pos_y / 100)
+                painter.setPen(QColor("#FFD700"))
+                painter.setFont(QFont("Segoe UI", max(7, int(round(8 * k)))))
+                painter.drawText(QRect(ox, oy + int(24 * k), vw, int(18 * k) + 6), Qt.AlignmentFlag.AlignCenter,
+                                 "(chưa chọn ảnh PNG)")
 
-            painter.drawPixmap(px, py, scaled)
+        # ---- Viền khung + nhãn ----
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setPen(QPen(QColor("#4AD8C2"), 2))
+        painter.drawRect(ox, oy, vw, vh)
 
-            # Ve khung quanh PNG
-            painter.setPen(QPen(QColor("#FFD700"), 1, Qt.PenStyle.DashLine))
-            painter.drawRect(px, py, pw, ph)
-
+        lf = max(7, int(round(8 * k)))
+        off = int(6 * k)
+        painter.setFont(QFont("Segoe UI", lf, QFont.Weight.Bold))
         painter.setPen(QColor("#4AD8C2"))
-        header_font = QFont("Segoe UI", 9, QFont.Weight.Bold)
-        painter.setFont(header_font)
-        painter.drawText(offset_x + 8, offset_y + 18, self._aspect)
+        painter.drawText(ox + off, oy + int(14 * k), self._aspect)
+        if self._blur_on:
+            painter.setPen(QColor("#FF9466"))
+            painter.drawText(ox + off, blur_top - int(4 * k), f"▲ {self._blur_start}%")
+            painter.drawText(ox + off, blur_top + blur_h + int(13 * k), f"▼ {self._blur_end}%")
+        if self._png_on and self._pixmap:
+            painter.setPen(QColor("#FFD700"))
+            painter.drawText(ox + off, oy + vh - off,
+                             f"PNG {self._pos_x}%, {self._pos_y}% • rộng {self._width_percent}%")
 
-        painter.setPen(QColor("#9AA3B2"))
-        painter.setFont(QFont("Segoe UI", 8))
-        painter.drawText(w // 2 - 32, offset_y + vh + 28, "khung video")
+
+class PreviewWindow(QWidget):
+    """Cửa sổ riêng chỉ chứa phần XEM TRƯỚC bố cục. Kéo cạnh/góc để đổi kích cỡ tự do,
+    có nút Toàn màn hình / Chuyển màn hình / Đóng. Nội dung đồng bộ trực tiếp với giao diện chính."""
+    closed = pyqtSignal()
+
+    def __init__(self, parent, ref_canvas):
+        super().__init__(parent, Qt.WindowType.Window)
+        self.setWindowTitle("Xem trước bố cục khung hình")
+        self.setMinimumSize(320, 300)          # nhỏ -> co giãn thoải mái
+        self._normal_geo = None
+
+        lo = QVBoxLayout(self)
+        lo.setContentsMargins(12, 10, 12, 10)
+        lo.setSpacing(8)
+
+        # ---- Thanh nút ----
+        bar = QHBoxLayout()
+        bar.setSpacing(8)
+        title = QLabel("🖼  Xem trước bố cục khung hình")
+        title.setObjectName("CardTitle")
+        bar.addWidget(title)
+        bar.addStretch()
+
+        self.BtnFullscreen = QPushButton("⛶  Toàn màn hình")
+        self.BtnFullscreen.setStyleSheet(_push_btn_style(COLOR_PRIMARY))
+        self.BtnFullscreen.setToolTip("Bật/tắt toàn màn hình (F11)")
+        self.BtnFullscreen.clicked.connect(self.toggle_fullscreen)
+        bar.addWidget(self.BtnFullscreen)
+
+        self.BtnMoveScreen = QPushButton("🖥  Chuyển màn hình")
+        self.BtnMoveScreen.setStyleSheet(_push_btn_style(COLOR_ACCENT))
+        self.BtnMoveScreen.setToolTip("Chuyển cửa sổ sang màn hình khác")
+        self.BtnMoveScreen.clicked.connect(self.move_to_next_screen)
+        bar.addWidget(self.BtnMoveScreen)
+
+        self.BtnClose = QPushButton("✕  Đóng")
+        self.BtnClose.setStyleSheet(_push_btn_style(COLOR_DANGER))
+        self.BtnClose.setToolTip("Đóng cửa sổ preview (Esc)")
+        self.BtnClose.clicked.connect(self.close)
+        bar.addWidget(self.BtnClose)
+        lo.addLayout(bar)
+
+        # ---- Canvas ----
+        frame = QFrame()
+        frame.setObjectName("PreviewFrame")
+        frame.setStyleSheet(
+            f"QFrame#PreviewFrame {{ background:{COLOR_CARD}; border:1px solid {COLOR_BORDER}; "
+            f"border-radius:10px; }}")
+        flo = QVBoxLayout(frame)
+        flo.setContentsMargins(6, 6, 6, 6)
+        self.canvas = LayoutPreviewCanvas(ref_canvas=ref_canvas)
+        self.canvas.setMinimumSize(200, 200)
+        flo.addWidget(self.canvas, 1)
+        lo.addWidget(frame, 1)
+
+        hint = QLabel(
+            "<span style='color:#FF9466'>■</span> Vùng blur / sub &nbsp; "
+            "<span style='color:#FFD700'>■</span> Ảnh PNG &nbsp;&nbsp;•&nbsp;&nbsp; "
+            "Kéo cạnh/góc cửa sổ để đổi kích cỡ • F11: toàn màn hình • Esc: thoát / đóng")
+        hint.setStyleSheet(f"color:{COLOR_MUTED}; font-size:11px;")
+        hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        lo.addWidget(hint)
+
+        QShortcut(QKeySequence("F11"), self, activated=self.toggle_fullscreen)
+        QShortcut(QKeySequence("Esc"), self, activated=self._on_escape)
+
+    # ---------------------------------------------------
+    def toggle_fullscreen(self):
+        if self.isFullScreen():
+            self.showNormal()
+            self.BtnFullscreen.setText("⛶  Toàn màn hình")
+        else:
+            self.showFullScreen()
+            self.BtnFullscreen.setText("🗗  Thu nhỏ")
+
+    def _on_escape(self):
+        if self.isFullScreen():
+            self.toggle_fullscreen()
+        else:
+            self.close()
+
+    def move_to_next_screen(self):
+        screens = QApplication.screens()
+        if len(screens) < 2:
+            return
+        cur = self.screen()
+        idx = screens.index(cur) if cur in screens else 0
+        nxt = screens[(idx + 1) % len(screens)]
+        was_full = self.isFullScreen()
+        if was_full:
+            self.showNormal()
+        geo = nxt.availableGeometry()
+        w = min(self.width(), geo.width() - 40)
+        h = min(self.height(), geo.height() - 40)
+        self.resize(w, h)
+        self.move(geo.x() + (geo.width() - w) // 2, geo.y() + (geo.height() - h) // 2)
+        if was_full:
+            self.showFullScreen()
+
+    def showEvent(self, event):
+        self.BtnMoveScreen.setVisible(len(QApplication.screens()) > 1)
+        super().showEvent(event)
+
+    def closeEvent(self, event):
+        if self.isFullScreen():
+            self.showNormal()
+            self.BtnFullscreen.setText("⛶  Toàn màn hình")
+        event.accept()
+        self.closed.emit()
 
 
 # ============================================================
@@ -886,8 +860,10 @@ class AutomationWindow(QMainWindow):
         self.setMinimumSize(980, 820)
         self.setStyleSheet(APP_STYLESHEET)
 
+        self._preview_win = None
         self.InitUI()
         self.RestoreConfig()
+        self._refresh_preview()
 
     # ---------------------------------------------------
     def ScanDir(self, Path, Extension):
@@ -902,11 +878,6 @@ class AutomationWindow(QMainWindow):
 
     def OnBgmToggled(self, Checked):
         self.BgmCombo.setEnabled(Checked)
-        if Checked:
-            self.RadioMute.setChecked(True)
-            self.RadioDuck.setEnabled(False)
-        else:
-            self.RadioDuck.setEnabled(True)
 
     def _update_color_btn(self, btn, color):
         btn.setStyleSheet(
@@ -917,8 +888,7 @@ class AutomationWindow(QMainWindow):
         if color.isValid():
             self._font_color = color
             self._update_color_btn(self.FontColorBtn, color)
-            if hasattr(self, 'BlurPreview') and self.BlurPreview.isVisible():
-                self._on_blur_changed()
+            self._refresh_preview()
 
     def _pick_outline_color(self):
         color = QColorDialog.getColor(self._outline_color, self, "Chọn màu viền")
@@ -940,7 +910,82 @@ class AutomationWindow(QMainWindow):
         fc = self._font_color.name()
         return fn, fs, fc
 
-    def _on_blur_changed(self):
+    # ---------------------------------------------------
+    #  PHÓNG TO PREVIEW RA CỬA SỔ RIÊNG (tự co giãn kích cỡ)
+    # ---------------------------------------------------
+    def _toggle_editor_window(self):
+        if self._preview_win is not None and self._preview_win.isVisible():
+            self._close_preview_window()
+        else:
+            self._open_preview_window()
+
+    def _open_preview_window(self):
+        if self._preview_win is None:
+            win = PreviewWindow(self, self.LayoutPreview)
+            win.closed.connect(self._on_preview_closed)
+            self._preview_win = win
+
+            # Lần đầu: ưu tiên màn hình khác với cửa sổ chính (nếu có)
+            cur = self.screen()
+            other = next((sc for sc in QApplication.screens() if sc != cur), None)
+            geo = (other or cur).availableGeometry()
+            w = min(900, geo.width() - 80)
+            h = min(900, geo.height() - 80)
+            win.resize(w, h)
+            win.move(geo.x() + (geo.width() - w) // 2, geo.y() + (geo.height() - h) // 2)
+
+        win = self._preview_win
+        self._refresh_preview()
+        self.BtnPopOut.setText("⤡  Đóng cửa sổ preview")
+        self.BtnPopOut.setStyleSheet(_push_btn_style(COLOR_DANGER))
+        win.show()
+        win.raise_()
+        win.activateWindow()
+
+    def _close_preview_window(self):
+        win = self._preview_win
+        if win is not None and win.isVisible():
+            win.close()          # -> phát tín hiệu closed -> _on_preview_closed
+
+    def _on_preview_closed(self):
+        self.BtnPopOut.setText("⤢  Phóng to preview")
+        self.BtnPopOut.setStyleSheet(_push_btn_style(COLOR_PRIMARY))
+
+    def _refresh_preview(self, *_args):
+        """Vẽ lại canvas xem trước gộp (phụ đề + blur + PNG)."""
+        canvas = getattr(self, "LayoutPreview", None)
+        if canvas is None:
+            return
+        # Các widget có thể chưa được tạo xong khi đang dựng UI
+        needed = ("BlurStartSlider", "BlurEndSlider", "PngPosXSlider", "PngPosYSlider",
+                  "PngWidthSlider", "PngAnchorCombo", "PngPathEdit", "PngOverlayCheck",
+                  "PngFullVideoCheck", "BlurCheck", "AspectRatioCombo", "FontCombo",
+                  "FontSizeSpin")
+        if not all(hasattr(self, n) for n in needed):
+            return
+        fn, fs, fc = self._get_font_data_for_preview()
+        has_sub = self.HasSubtitleCheck.isChecked() if hasattr(self, "HasSubtitleCheck") else True
+        state = dict(
+            blur_on=self.BlurCheck.isChecked(),
+            blur_start=self.BlurStartSlider.value(),
+            blur_end=self.BlurEndSlider.value(),
+            aspect=self.AspectRatioCombo.currentText(),
+            has_sub=has_sub,
+            font_name=fn, font_size=fs, font_color=fc,
+            png_on=self.PngOverlayCheck.isChecked(),
+            png_full=self.PngFullVideoCheck.isChecked(),
+            png_path=self.PngPathEdit.text().strip(),
+            pos_x=self.PngPosXSlider.value(),
+            pos_y=self.PngPosYSlider.value(),
+            width_percent=self.PngWidthSlider.value(),
+            anchor=self.PngAnchorCombo.currentText(),
+        )
+        canvas.set_state(**state)
+        win = getattr(self, "_preview_win", None)
+        if win is not None:
+            win.canvas.set_state(**state)
+
+    def _on_blur_changed(self, *_args):
         start_val = self.BlurStartSlider.value()
         end_val = self.BlurEndSlider.value()
         if start_val >= end_val:
@@ -952,30 +997,7 @@ class AutomationWindow(QMainWindow):
                 return
         self.BlurStartLabel.setText(f"{start_val}%")
         self.BlurEndLabel.setText(f"{end_val}%")
-        aspect = self.AspectRatioCombo.currentText()
-        if hasattr(self, 'BlurPreview') and self.BlurPreview.isVisible():
-            fn, fs, fc = self._get_font_data_for_preview()
-            self.BlurPreview.update_preview(start_val, end_val, aspect, fn, fs, fc)
-
-    def _show_blur_preview(self):
-        if not hasattr(self, 'BlurPreview'):
-            self.BlurPreview = BlurPreviewDialog(self)
-        if self.BlurPreview.isVisible():
-            self.BlurPreview.hide()
-            self.BtnBlurPreview.setStyleSheet(_push_btn_style(COLOR_PRIMARY))
-        else:
-            start_val = self.BlurStartSlider.value()
-            end_val = self.BlurEndSlider.value()
-            aspect = self.AspectRatioCombo.currentText()
-            fn, fs, fc = self._get_font_data_for_preview()
-            self.BlurPreview.update_preview(start_val, end_val, aspect, fn, fs, fc)
-            main_pos = self.pos()
-            main_size = self.size()
-            dialog_x = main_pos.x() + main_size.width() + 10
-            dialog_y = main_pos.y()
-            self.BlurPreview.move(dialog_x, dialog_y)
-            self.BlurPreview.show()
-            self.BtnBlurPreview.setStyleSheet(_push_btn_style(COLOR_DANGER))
+        self._refresh_preview()
 
     def BrowseFont(self):
         dialog = QDialog(self)
@@ -1024,6 +1046,7 @@ class AutomationWindow(QMainWindow):
             else:
                 self.FontCombo.setCurrentText(font_combo.currentText())
                 self.custom_font_path = None
+            self._refresh_preview()
             dialog.accept()
 
         btn_ok.clicked.connect(apply_font)
@@ -1331,6 +1354,9 @@ class AutomationWindow(QMainWindow):
         self.BgmCombo = QComboBox()
         self.BgmCombo.addItems(self.ScanDir("bgm", (".mp3", ".wav", ".m4a")))
         self.BgmCombo.setEnabled(False)
+        self.BgmCheck.setEnabled(self.BgmCombo.count() > 0)
+        if self.BgmCombo.count() == 0:
+            self.BgmCheck.setToolTip("Thêm file nhạc vào thư mục bgm để bật tùy chọn này")
         self.BgmCheck.toggled.connect(self.OnBgmToggled)
         al.addWidget(self.BgmCombo)
         al.addStretch()
@@ -1365,7 +1391,7 @@ class AutomationWindow(QMainWindow):
 
         tr1 = QHBoxLayout()
         tr1.setSpacing(8)
-        tr1.addWidget(QLabel("Kiểu dịch:"))
+        tr1.addWidget(QLabel("Kiểu lọc (Bộ lọc):"))
         self.StyleCombo = QComboBox()
         self.StyleCombo.addItems(["tinh_cam", "hai_huoc", "giang_ho", "xa_giao"])
         self.RadioGemini.toggled.connect(lambda c: self.StyleCombo.setEnabled(not c))
@@ -1394,14 +1420,6 @@ class AutomationWindow(QMainWindow):
         vl2.setSpacing(14)
 
         vl2.addWidget(_section_label("HIỂN THỊ CHUNG"))
-        vr1 = QHBoxLayout()
-        vr1.setSpacing(10)
-        self.BlurCheck = QCheckBox("Làm mờ phụ đề cũ")
-        self.BlurCheck.setChecked(True)
-        vr1.addWidget(self.BlurCheck)
-        vr1.addStretch()
-        vl2.addLayout(vr1)
-
         vr1b = QHBoxLayout()
         vr1b.setSpacing(8)
         vr1b.addWidget(QLabel("Tỷ lệ khung hình:"))
@@ -1409,17 +1427,13 @@ class AutomationWindow(QMainWindow):
         self.AspectRatioCombo.addItems(["auto", "16:9", "9:16"])
         self.AspectRatioCombo.setCurrentText("auto")
         vr1b.addWidget(self.AspectRatioCombo)
-        self.AspectRatioCombo.currentTextChanged.connect(
-            lambda _: self._on_blur_changed() if hasattr(self, 'BlurPreview') else None)
-        self.AspectRatioCombo.currentTextChanged.connect(
-            lambda _: self._update_png_preview() if hasattr(self, 'PngPreview') else None)
+        self.AspectRatioCombo.currentTextChanged.connect(self._refresh_preview)
         vr1b.addSpacing(16)
         vr1b.addWidget(QLabel("Cỡ chữ phụ đề:"))
         self.FontSizeSpin = QSpinBox()
         self.FontSizeSpin.setRange(16, 60)
         self.FontSizeSpin.setValue(32)
-        self.FontSizeSpin.valueChanged.connect(
-            lambda _: self._on_blur_changed() if hasattr(self, 'BlurPreview') and self.BlurPreview.isVisible() else None)
+        self.FontSizeSpin.valueChanged.connect(self._refresh_preview)
         vr1b.addWidget(self.FontSizeSpin)
         vr1b.addStretch()
         vl2.addLayout(vr1b)
@@ -1433,70 +1447,62 @@ class AutomationWindow(QMainWindow):
         vr2.addStretch()
         vl2.addLayout(vr2)
 
-        sep1 = QFrame()
-        sep1.setObjectName("CardSep")
-        sep1.setFrameShape(QFrame.Shape.HLine)
-        vl2.addWidget(sep1)
+        # ============================================================
+        #  BỐ CỤC KHUNG HÌNH: PHỤ ĐỀ + VÙNG BLUR + PNG  (1 giao diện duy nhất)
+        #  Trái: xem trước trực tiếp | Phải: toàn bộ thông số
+        # ============================================================
+        effects_group = QGroupBox("Bố cục khung hình: Phụ đề • Vùng blur • Ảnh PNG")
+        effects_group.setObjectName("ImageEffectsGroup")
+        effects_group.setStyleSheet(
+            f"QGroupBox {{ border:1px solid {COLOR_BORDER}; border-radius:8px; "
+            f"margin-top:8px; padding:12px 8px 8px 8px; font-weight:600; }} "
+            f"QGroupBox::title {{ subcontrol-origin:margin; left:10px; padding:0 5px; "
+            f"color:{COLOR_PRIMARY_DARK}; }}"
+        )
+        lg = QHBoxLayout(effects_group)
+        lg.setContentsMargins(10, 14, 10, 10)
+        lg.setSpacing(16)
 
-        vl2.addWidget(_section_label("VÙNG LÀM MỜ"))
-        blur_row = QHBoxLayout()
-        blur_row.setSpacing(18)
-        self.BtnBlurPreview = QPushButton("📺\nXem trước")
-        self.BtnBlurPreview.setFixedSize(92, 58)
-        self.BtnBlurPreview.setStyleSheet(_push_btn_style(COLOR_PRIMARY, radius=8, pad="4px"))
-        self.BtnBlurPreview.clicked.connect(self._show_blur_preview)
-        blur_row.addWidget(self.BtnBlurPreview)
+        # ---- Cột trái: xem trước trực tiếp ----
+        prev_col = QVBoxLayout()
+        prev_col.setSpacing(6)
 
-        bc = QVBoxLayout()
-        bc.setSpacing(12)
-        b1 = QHBoxLayout()
-        b1.setSpacing(8)
-        b1.addWidget(QLabel("Bắt đầu:"))
-        self.BlurStartSlider = QSlider(Qt.Orientation.Horizontal)
-        self.BlurStartSlider.setRange(50, 95)
-        self.BlurStartSlider.setValue(80)
-        self.BlurStartLabel = QLabel("80%")
-        self.BlurStartLabel.setFixedWidth(40)
-        self.BlurStartSlider.valueChanged.connect(self._on_blur_changed)
-        b1.addWidget(self.BlurStartSlider, 1)
-        b1.addWidget(self.BlurStartLabel)
-        bc.addLayout(b1)
+        zoom_row = QHBoxLayout()
+        zoom_row.addStretch()
+        self.BtnPopOut = QPushButton("⤢  Phóng to preview")
+        self.BtnPopOut.setStyleSheet(_push_btn_style(COLOR_PRIMARY))
+        self.BtnPopOut.setToolTip(
+            "Mở phần xem trước ở cửa sổ riêng, kéo cạnh/góc để đổi kích cỡ tự do\n"
+            "(có nút Toàn màn hình / Chuyển màn hình)")
+        self.BtnPopOut.clicked.connect(self._toggle_editor_window)
+        zoom_row.addWidget(self.BtnPopOut)
+        prev_col.addLayout(zoom_row)
 
-        b2 = QHBoxLayout()
-        b2.setSpacing(8)
-        b2.addWidget(QLabel("Kết thúc:"))
-        self.BlurEndSlider = QSlider(Qt.Orientation.Horizontal)
-        self.BlurEndSlider.setRange(55, 100)
-        self.BlurEndSlider.setValue(95)
-        self.BlurEndLabel = QLabel("95%")
-        self.BlurEndLabel.setFixedWidth(40)
-        self.BlurEndSlider.valueChanged.connect(self._on_blur_changed)
-        b2.addWidget(self.BlurEndSlider, 1)
-        b2.addWidget(self.BlurEndLabel)
-        bc.addLayout(b2)
+        prev_frame = QFrame()
+        prev_frame.setObjectName("PreviewFrame")
+        prev_frame.setStyleSheet(
+            f"QFrame#PreviewFrame {{ background:{COLOR_CARD}; border:1px solid {COLOR_BORDER}; "
+            f"border-radius:10px; }}")
+        pf_lo = QVBoxLayout(prev_frame)
+        pf_lo.setContentsMargins(6, 6, 6, 6)
+        self.LayoutPreview = LayoutPreviewCanvas()
+        pf_lo.addWidget(self.LayoutPreview, 1)
+        prev_col.addWidget(prev_frame, 1)
+        legend = QLabel(
+            "<span style='color:#FF9466'>■</span> Vùng blur / sub &nbsp; "
+            "<span style='color:#FFD700'>■</span> Ảnh PNG")
+        legend.setStyleSheet(f"color:{COLOR_MUTED}; font-size:11px;")
+        legend.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        prev_col.addWidget(legend)
+        lg.addLayout(prev_col, 2)
 
-        b3 = QHBoxLayout()
-        b3.setSpacing(8)
-        b3.addWidget(QLabel("Cường độ:"))
-        self.BlurIntensitySlider = QSlider(Qt.Orientation.Horizontal)
-        self.BlurIntensitySlider.setRange(1, 15)
-        self.BlurIntensitySlider.setValue(10)
-        self.BlurIntensityLabel = QLabel("10")
-        self.BlurIntensityLabel.setFixedWidth(40)
-        self.BlurIntensitySlider.valueChanged.connect(lambda v: self.BlurIntensityLabel.setText(str(v)))
-        b3.addWidget(self.BlurIntensitySlider, 1)
-        b3.addWidget(self.BlurIntensityLabel)
-        bc.addLayout(b3)
+        # ---- Cột phải: thông số ----
+        ctl = QVBoxLayout()
+        ctl.setSpacing(8)
+        lg.addLayout(ctl, 3)
 
-        blur_row.addLayout(bc, 1)
-        vl2.addLayout(blur_row)
-
-        sep2 = QFrame()
-        sep2.setObjectName("CardSep")
-        sep2.setFrameShape(QFrame.Shape.HLine)
-        vl2.addWidget(sep2)
-
-        vl2.addWidget(_section_label("FONT CHỮ & MÀU SẮC"))
+        # --- 1) PHỤ ĐỀ ---
+        ctl.addWidget(_section_label("① PHỤ ĐỀ: FONT & MÀU SẮC"))
         vr4 = QHBoxLayout()
         vr4.setSpacing(8)
         vr4.addWidget(QLabel("Font:"))
@@ -1514,10 +1520,9 @@ class AutomationWindow(QMainWindow):
         self.BtnBrowseFont = QPushButton("Chọn font...")
         self.BtnBrowseFont.setStyleSheet(_push_btn_style(COLOR_ACCENT))
         self.BtnBrowseFont.clicked.connect(self.BrowseFont)
-        self.FontCombo.currentTextChanged.connect(lambda _: self._on_blur_changed()
-            if hasattr(self, 'BlurPreview') and self.BlurPreview.isVisible() else None)
+        self.FontCombo.currentTextChanged.connect(self._refresh_preview)
         vr4.addWidget(self.BtnBrowseFont)
-        vl2.addLayout(vr4)
+        ctl.addLayout(vr4)
 
         vr5 = QHBoxLayout()
         vr5.setSpacing(10)
@@ -1547,15 +1552,69 @@ class AutomationWindow(QMainWindow):
         self.BackColorBtn.clicked.connect(self._pick_back_color)
         vr5.addWidget(self.BackColorBtn)
         vr5.addStretch()
-        vl2.addLayout(vr5)
+        ctl.addLayout(vr5)
 
-        # ---- Thêm tab PNG Overlay và HasSubtitle vào cuối ----
-        sep3 = QFrame()
-        sep3.setObjectName("CardSep")
-        sep3.setFrameShape(QFrame.Shape.HLine)
-        vl2.addWidget(sep3)
+        sep_a = QFrame()
+        sep_a.setObjectName("CardSep")
+        sep_a.setFrameShape(QFrame.Shape.HLine)
+        ctl.addWidget(sep_a)
 
-        vl2.addWidget(_section_label("CHÈN ẢNH PNG OVERLAY"))
+        # --- 2) VÙNG BLUR / VỊ TRÍ PHỤ ĐỀ ---
+        ctl.addWidget(_section_label("② VÙNG BLUR / VỊ TRÍ PHỤ ĐỀ"))
+        blur_toggle_row = QHBoxLayout()
+        self.BlurCheck = QCheckBox("Làm mờ phụ đề cũ")
+        self.BlurCheck.setChecked(True)
+        self.BlurCheck.toggled.connect(self._refresh_preview)
+        blur_toggle_row.addWidget(self.BlurCheck)
+        blur_toggle_row.addStretch()
+        ctl.addLayout(blur_toggle_row)
+
+        b1 = QHBoxLayout()
+        b1.setSpacing(8)
+        b1.addWidget(QLabel("Bắt đầu:"))
+        self.BlurStartSlider = QSlider(Qt.Orientation.Horizontal)
+        self.BlurStartSlider.setRange(50, 95)
+        self.BlurStartSlider.setValue(80)
+        self.BlurStartLabel = QLabel("80%")
+        self.BlurStartLabel.setFixedWidth(40)
+        self.BlurStartSlider.valueChanged.connect(self._on_blur_changed)
+        b1.addWidget(self.BlurStartSlider, 1)
+        b1.addWidget(self.BlurStartLabel)
+        ctl.addLayout(b1)
+
+        b2 = QHBoxLayout()
+        b2.setSpacing(8)
+        b2.addWidget(QLabel("Kết thúc:"))
+        self.BlurEndSlider = QSlider(Qt.Orientation.Horizontal)
+        self.BlurEndSlider.setRange(55, 100)
+        self.BlurEndSlider.setValue(95)
+        self.BlurEndLabel = QLabel("95%")
+        self.BlurEndLabel.setFixedWidth(40)
+        self.BlurEndSlider.valueChanged.connect(self._on_blur_changed)
+        b2.addWidget(self.BlurEndSlider, 1)
+        b2.addWidget(self.BlurEndLabel)
+        ctl.addLayout(b2)
+
+        b3 = QHBoxLayout()
+        b3.setSpacing(8)
+        b3.addWidget(QLabel("Cường độ:"))
+        self.BlurIntensitySlider = QSlider(Qt.Orientation.Horizontal)
+        self.BlurIntensitySlider.setRange(1, 15)
+        self.BlurIntensitySlider.setValue(10)
+        self.BlurIntensityLabel = QLabel("10")
+        self.BlurIntensityLabel.setFixedWidth(40)
+        self.BlurIntensitySlider.valueChanged.connect(lambda v: self.BlurIntensityLabel.setText(str(v)))
+        b3.addWidget(self.BlurIntensitySlider, 1)
+        b3.addWidget(self.BlurIntensityLabel)
+        ctl.addLayout(b3)
+
+        sep_b = QFrame()
+        sep_b.setObjectName("CardSep")
+        sep_b.setFrameShape(QFrame.Shape.HLine)
+        ctl.addWidget(sep_b)
+
+        # --- 3) PNG OVERLAY ---
+        ctl.addWidget(_section_label("③ ẢNH PNG OVERLAY"))
         png_row1 = QHBoxLayout()
         png_row1.setSpacing(8)
         self.PngOverlayCheck = QCheckBox("Bật chèn ảnh PNG")
@@ -1565,21 +1624,21 @@ class AutomationWindow(QMainWindow):
         self.PngFullVideoCheck.setChecked(False)
         png_row1.addWidget(self.PngFullVideoCheck)
         png_row1.addStretch()
-        vl2.addLayout(png_row1)
+        ctl.addLayout(png_row1)
 
         png_file_row = QHBoxLayout()
         png_file_row.setSpacing(8)
         self.PngPathEdit = QLineEdit()
         self.PngPathEdit.setPlaceholderText("Chọn file PNG...")
         self.PngPathEdit.setReadOnly(True)
+        self.PngPathEdit.textChanged.connect(self._refresh_preview)
         self.BtnBrowsePng = QPushButton("📁  Chọn PNG")
         self.BtnBrowsePng.setStyleSheet(_push_btn_style(COLOR_ACCENT))
         self.BtnBrowsePng.clicked.connect(self._browse_png)
         png_file_row.addWidget(self.PngPathEdit, 1)
         png_file_row.addWidget(self.BtnBrowsePng)
-        vl2.addLayout(png_file_row)
+        ctl.addLayout(png_file_row)
 
-        # Sliders cho vi tri, kich thuoc
         png_pos_row = QHBoxLayout()
         png_pos_row.setSpacing(8)
         png_pos_row.addWidget(QLabel("Vị trí X%:"))
@@ -1591,7 +1650,7 @@ class AutomationWindow(QMainWindow):
         self.PngPosXSlider.valueChanged.connect(lambda v: self._on_png_slider_changed(v, "pos_x"))
         png_pos_row.addWidget(self.PngPosXSlider, 1)
         png_pos_row.addWidget(self.PngPosXLabel)
-        vl2.addLayout(png_pos_row)
+        ctl.addLayout(png_pos_row)
 
         png_pos_row2 = QHBoxLayout()
         png_pos_row2.setSpacing(8)
@@ -1604,7 +1663,7 @@ class AutomationWindow(QMainWindow):
         self.PngPosYSlider.valueChanged.connect(lambda v: self._on_png_slider_changed(v, "pos_y"))
         png_pos_row2.addWidget(self.PngPosYSlider, 1)
         png_pos_row2.addWidget(self.PngPosYLabel)
-        vl2.addLayout(png_pos_row2)
+        ctl.addLayout(png_pos_row2)
 
         png_size_row = QHBoxLayout()
         png_size_row.setSpacing(8)
@@ -1617,9 +1676,8 @@ class AutomationWindow(QMainWindow):
         self.PngWidthSlider.valueChanged.connect(lambda v: self._on_png_slider_changed(v, "width"))
         png_size_row.addWidget(self.PngWidthSlider, 1)
         png_size_row.addWidget(self.PngWidthLabel)
-        vl2.addLayout(png_size_row)
+        ctl.addLayout(png_size_row)
 
-        # Start/End time
         png_time_row = QHBoxLayout()
         png_time_row.setSpacing(8)
         png_time_row.addWidget(QLabel("Bắt đầu (s):"))
@@ -1628,7 +1686,6 @@ class AutomationWindow(QMainWindow):
         self.PngStartTimeSpin.setValue(0)
         self.PngStartTimeSpin.setSuffix(" s")
         png_time_row.addWidget(self.PngStartTimeSpin)
-        self.PngStartTimeSpin.valueChanged.connect(lambda _: self._update_png_preview())
         png_time_row.addSpacing(6)
         png_time_row.addWidget(QLabel("Kết thúc (s):"))
         self.PngEndTimeSpin = QSpinBox()
@@ -1636,26 +1693,27 @@ class AutomationWindow(QMainWindow):
         self.PngEndTimeSpin.setValue(0)
         self.PngEndTimeSpin.setSuffix(" s")
         png_time_row.addWidget(self.PngEndTimeSpin)
-        self.PngEndTimeSpin.valueChanged.connect(lambda _: self._update_png_preview())
-        png_time_row.addStretch()
-        vl2.addLayout(png_time_row)
-
-        # Anchor + Preview button
-        png_bottom_row = QHBoxLayout()
-        png_bottom_row.setSpacing(8)
-        png_bottom_row.addWidget(QLabel("Anchor:"))
+        png_time_row.addSpacing(10)
+        png_time_row.addWidget(QLabel("Anchor:"))
         self.PngAnchorCombo = QComboBox()
         self.PngAnchorCombo.addItems(["center", "top_left"])
         self.PngAnchorCombo.setCurrentText("center")
-        png_bottom_row.addWidget(self.PngAnchorCombo)
-        self.PngAnchorCombo.currentTextChanged.connect(lambda _: self._update_png_preview())
-        png_bottom_row.addSpacing(16)
-        self.BtnPngPreview = QPushButton("👁️  Xem trước")
-        self.BtnPngPreview.setStyleSheet(_push_btn_style(COLOR_PRIMARY))
-        self.BtnPngPreview.clicked.connect(self._show_png_preview)
-        png_bottom_row.addWidget(self.BtnPngPreview)
-        png_bottom_row.addStretch()
-        vl2.addLayout(png_bottom_row)
+        self.PngAnchorCombo.currentTextChanged.connect(self._refresh_preview)
+        png_time_row.addWidget(self.PngAnchorCombo)
+        png_time_row.addStretch()
+        ctl.addLayout(png_time_row)
+        ctl.addStretch()
+
+        vl2.addWidget(effects_group)
+        self.EditorGroup = effects_group
+
+        self.PngOverlayCheck.toggled.connect(self._update_png_controls_enabled)
+        self.PngFullVideoCheck.toggled.connect(self._update_png_controls_enabled)
+        self.PngOverlayCheck.toggled.connect(self._refresh_preview)
+        self.PngFullVideoCheck.toggled.connect(self._refresh_preview)
+        self.SubBgCheck.toggled.connect(self.BackColorBtn.setEnabled)
+        self._update_png_controls_enabled()
+        self.BackColorBtn.setEnabled(self.SubBgCheck.isChecked())
 
         # HasSubtitle checkbox
         sep4 = QFrame()
@@ -1667,6 +1725,7 @@ class AutomationWindow(QMainWindow):
         sub_opt_row.setSpacing(8)
         self.HasSubtitleCheck = QCheckBox("Có phụ đề")
         self.HasSubtitleCheck.setChecked(True)
+        self.HasSubtitleCheck.toggled.connect(self._refresh_preview)
         sub_opt_row.addWidget(self.HasSubtitleCheck)
         sub_opt_row.addStretch()
         vl2.addLayout(sub_opt_row)
@@ -1777,7 +1836,14 @@ class AutomationWindow(QMainWindow):
         self.QualityCombo.addItems(["p1", "p2", "p3", "p4", "p5", "p6", "p7"])
         self.QualityCombo.setCurrentText("p4")
         hrow_quality.addWidget(self.QualityCombo, 1)
+        hrow_quality.addWidget(QLabel("Chế độ:"))
+        self.ProcessingModeCombo = QComboBox()
+        self.ProcessingModeCombo.addItems(["auto", "safe", "merged"])
+        hrow_quality.addWidget(self.ProcessingModeCombo, 1)
         hl.addLayout(hrow_quality)
+        self.ParallelSafeCheck = QCheckBox("Chạy song song STT và xử lý video (safe)")
+        self.ParallelSafeCheck.setChecked(True)
+        hl.addWidget(self.ParallelSafeCheck)
         hl.addStretch()
 
         cols.addWidget(hg, 1)
@@ -1789,64 +1855,38 @@ class AutomationWindow(QMainWindow):
     #  FILE / CONFIG / RUN — logic giữ nguyên
     # ---------------------------------------------------
     def _on_png_slider_changed(self, value, field_name):
-        """Cap nhat label va preview khi slider PNG thay doi"""
-        # Cap nhat label
+        """Cập nhật label và preview khi slider PNG thay đổi"""
         if field_name == "pos_x":
             self.PngPosXLabel.setText(f"{value}%")
         elif field_name == "pos_y":
             self.PngPosYLabel.setText(f"{value}%")
         elif field_name == "width":
             self.PngWidthLabel.setText(f"{value}%")
-        # Cap nhat preview neu dang mo
-        if hasattr(self, 'PngPreview') and self.PngPreview.isVisible():
-            pos_x = self.PngPosXSlider.value()
-            pos_y = self.PngPosYSlider.value()
-            width_percent = self.PngWidthSlider.value()
-            anchor = self.PngAnchorCombo.currentText()
-            aspect = self.AspectRatioCombo.currentText()
-            png_path = self.PngPathEdit.text().strip()
-            self.PngPreview.update_preview(pos_x, pos_y, width_percent, anchor, aspect, png_path)
+        self._refresh_preview()
 
     def _update_png_preview(self):
-        """Cap nhat preview PNG neu dang mo"""
-        if hasattr(self, 'PngPreview') and self.PngPreview.isVisible():
-            pos_x = self.PngPosXSlider.value()
-            pos_y = self.PngPosYSlider.value()
-            width_percent = self.PngWidthSlider.value()
-            anchor = self.PngAnchorCombo.currentText()
-            aspect = self.AspectRatioCombo.currentText()
-            png_path = self.PngPathEdit.text().strip()
-            self.PngPreview.update_preview(pos_x, pos_y, width_percent, anchor, aspect, png_path)
+        """Giữ tên cũ cho tương thích - dùng preview gộp."""
+        self._refresh_preview()
+
+    def _update_png_controls_enabled(self, *_args):
+        """Chỉ bật các thông số PNG khi overlay được chọn."""
+        enabled = self.PngOverlayCheck.isChecked()
+        for widget in (
+            self.PngFullVideoCheck, self.PngPathEdit, self.BtnBrowsePng,
+            self.PngPosXSlider, self.PngPosYSlider, self.PngWidthSlider,
+            self.PngAnchorCombo,
+        ):
+            widget.setEnabled(enabled)
+
+        timed_overlay = enabled and not self.PngFullVideoCheck.isChecked()
+        self.PngStartTimeSpin.setEnabled(timed_overlay)
+        self.PngEndTimeSpin.setEnabled(timed_overlay)
 
     def _browse_png(self):
         path, _ = QFileDialog.getOpenFileName(
             self, "Chọn file PNG", "", "PNG Files (*.png);;All files (*)")
         if path:
             self.PngPathEdit.setText(path)
-            # Tu dong cap nhat preview neu dang mo
-            self._update_png_preview()
-
-    def _show_png_preview(self):
-        if not hasattr(self, 'PngPreview'):
-            self.PngPreview = PngOverlayPreviewDialog(self)
-        if self.PngPreview.isVisible():
-            self.PngPreview.hide()
-            self.BtnPngPreview.setStyleSheet(_push_btn_style(COLOR_PRIMARY))
-        else:
-            pos_x = self.PngPosXSlider.value()
-            pos_y = self.PngPosYSlider.value()
-            width_percent = self.PngWidthSlider.value()
-            anchor = self.PngAnchorCombo.currentText()
-            aspect = self.AspectRatioCombo.currentText()
-            png_path = self.PngPathEdit.text().strip()
-            self.PngPreview.update_preview(pos_x, pos_y, width_percent, anchor, aspect, png_path)
-            main_pos = self.pos()
-            main_size = self.size()
-            dialog_x = main_pos.x() + main_size.width() + 10
-            dialog_y = main_pos.y()
-            self.PngPreview.move(dialog_x, dialog_y)
-            self.PngPreview.show()
-            self.BtnPngPreview.setStyleSheet(_push_btn_style(COLOR_DANGER))
 
     def BrowseFile(self):
         path, _ = QFileDialog.getOpenFileName(
@@ -1927,6 +1967,8 @@ class AutomationWindow(QMainWindow):
             "rvc_device": self.RvcDeviceCombo.currentText(),
             "render_device": self.RenderDeviceCombo.currentText().split()[0],
             "quality": self.QualityCombo.currentText(),
+            "processing_mode": self.ProcessingModeCombo.currentText(),
+            "parallel_safe": self.ParallelSafeCheck.isChecked(),
             "stt_model": self.SttModelCombo.currentText(),
             "tiktok_voice": self.TikTokVoiceCombo.currentText(),
             "brightness": self.BrightnessSlider.value(),
@@ -1990,12 +2032,13 @@ class AutomationWindow(QMainWindow):
                 else:
                     self.RvcBaseCombo.setCurrentText("Google Cloud Token")
             if c.get("rvc_mode"):
-                self.RvcModeCombo.setCurrentText(c["rvc_mode"].capitalize())
+                self.RvcModeCombo.setCurrentText(c["rvc_mode"].lower())
             for k, co in [("neutral_voice", self.NeutralVoiceCombo),
                           ("edge_voice", self.EdgeVoiceCombo),
                           ("rvc_model", self.ModelCombo),
                           ("stt_model", self.SttModelCombo),
                           ("quality", self.QualityCombo),
+                          ("processing_mode", self.ProcessingModeCombo),
                           ("aspect_ratio", self.AspectRatioCombo),
                           ("font_name", self.FontCombo),
                           ("tiktok_voice", self.TikTokVoiceCombo)]:
@@ -2003,6 +2046,7 @@ class AutomationWindow(QMainWindow):
                     idx = co.findText(c[k])
                     if idx >= 0:
                         co.setCurrentIndex(idx)
+            self.ParallelSafeCheck.setChecked(c.get("parallel_safe", True))
             if "blur_start_percent" in c:
                 self.BlurStartSlider.setValue(c["blur_start_percent"])
             if "blur_end_percent" in c:
@@ -2023,6 +2067,42 @@ class AutomationWindow(QMainWindow):
                     self.RenderDeviceCombo.setCurrentIndex(idx)
             if "blur_sub" in c:
                 self.BlurCheck.setChecked(c["blur_sub"])
+            if "audio_mode" in c:
+                if c["audio_mode"] == "mute":
+                    self.RadioMute.setChecked(True)
+                else:
+                    self.RadioDuck.setChecked(True)
+            saved_bgm = c.get("bgm_file")
+            bgm_index = self.BgmCombo.findText(saved_bgm) if saved_bgm else -1
+            if bgm_index >= 0:
+                self.BgmCombo.setCurrentIndex(bgm_index)
+                self.BgmCheck.setChecked(True)
+            else:
+                self.BgmCheck.setChecked(False)
+                if saved_bgm:
+                    self.LogArea.append(f"Không tìm thấy BGM đã lưu: {saved_bgm}")
+            if "sub_background" in c:
+                self.SubBgCheck.setChecked(c["sub_background"])
+            if "has_subtitle" in c:
+                self.HasSubtitleCheck.setChecked(c["has_subtitle"])
+            if "enable_png_overlay" in c:
+                self.PngOverlayCheck.setChecked(c["enable_png_overlay"])
+            if "png_path" in c:
+                self.PngPathEdit.setText(c["png_path"] or "")
+            for key, widget in [
+                ("png_pos_x", self.PngPosXSlider),
+                ("png_pos_y", self.PngPosYSlider),
+                ("png_width_percent", self.PngWidthSlider),
+                ("png_start_time", self.PngStartTimeSpin),
+                ("png_end_time", self.PngEndTimeSpin),
+            ]:
+                if key in c:
+                    widget.setValue(c[key])
+            if c.get("png_anchor"):
+                self.PngAnchorCombo.setCurrentText(c["png_anchor"])
+            if "png_full_video" in c:
+                self.PngFullVideoCheck.setChecked(c["png_full_video"])
+            self._update_png_controls_enabled()
             if c.get("trans_engine") == "GEMINI":
                 self.RadioGemini.setChecked(True)
             else:
@@ -2071,6 +2151,7 @@ class AutomationWindow(QMainWindow):
             self.saved_config = config
             save_config(config)
             self.RestoreConfig()
+            self._refresh_preview()
             QMessageBox.information(self, "Thành công", "Đã nhập cấu hình thành công!")
 
     def ResetConfig(self):
@@ -2086,15 +2167,20 @@ class AutomationWindow(QMainWindow):
         self.DVoiceRateSlider.setValue(10)
         self.RadioDuck.setChecked(True)
         self.BgmCheck.setChecked(False)
+        if self.BgmCombo.count() > 0:
+            self.BgmCombo.setCurrentIndex(0)
         self.RadioFilter.setChecked(True)
         self.StyleCombo.setCurrentIndex(0)
         self.LangCombo.setCurrentIndex(0)
         self.F0Spin.setValue(8)
         self.BlurCheck.setChecked(True)
+        self.SubBgCheck.setChecked(True)
+        self.HasSubtitleCheck.setChecked(True)
         self.AspectRatioCombo.setCurrentText("auto")
         self.FontSizeSpin.setValue(32)
         self.BlurStartSlider.setValue(80)
         self.BlurEndSlider.setValue(95)
+        self.BlurIntensitySlider.setValue(10)
         if self.FontCombo.count() > 0:
             self.FontCombo.setCurrentText("Arial")
         self.custom_font_path = None
@@ -2108,17 +2194,35 @@ class AutomationWindow(QMainWindow):
         self.RvcDeviceCombo.setCurrentIndex(0)
         self.RenderDeviceCombo.setCurrentIndex(0)
         self.QualityCombo.setCurrentText("p4")
+        self.ProcessingModeCombo.setCurrentText("auto")
+        self.ParallelSafeCheck.setChecked(True)
         self.SttModelCombo.setCurrentText("small")
         self.RvcModeCombo.setCurrentText("docker")
         self.BrightnessSlider.setValue(0)
         self.CutStartSpin.setValue(0)
         self.CutEndSpin.setValue(0)
+        self.PngOverlayCheck.setChecked(False)
+        self.PngFullVideoCheck.setChecked(False)
+        self.PngPathEdit.clear()
+        self.PngPosXSlider.setValue(50)
+        self.PngPosYSlider.setValue(10)
+        self.PngWidthSlider.setValue(40)
+        self.PngStartTimeSpin.setValue(0)
+        self.PngEndTimeSpin.setValue(0)
+        self.PngAnchorCombo.setCurrentText("center")
+        self._update_png_controls_enabled()
+        self._refresh_preview()
         self.LogArea.append("Đặt lại về mặc định")
 
     def StartAutomation(self):
         config = self.GetCurrentConfig()
         if not config["file_path"] or not os.path.exists(config["file_path"]):
             QMessageBox.warning(self, "Lỗi", "Vui lòng chọn file danh sách link hợp lệ!")
+            return
+        if config["enable_png_overlay"] and not (
+            config["png_path"] and os.path.isfile(config["png_path"])
+        ):
+            QMessageBox.warning(self, "Thiếu ảnh PNG", "Đang bật PNG overlay nhưng chưa chọn file PNG hợp lệ.")
             return
         if config["voice_type"] == "GTTS" or (config["voice_type"] == "RVC" and config["rvc_base"] == "NEUTRAL"):
             if not os.path.exists("service-account.json"):
@@ -2165,12 +2269,11 @@ class AutomationWindow(QMainWindow):
             self.controller.terminate_children()
             worker.wait(5000)
 
+        self._close_preview_window()
         try:
             save_config(self.GetCurrentConfig())
         except:
             pass
-        if hasattr(self, 'BlurPreview') and self.BlurPreview.isVisible():
-            self.BlurPreview.close()
         event.accept()
 
 

@@ -10,6 +10,10 @@ import asyncio
 import aiohttp
 import tempfile
 import hashlib
+import wave
+import time
+import numpy as np
+from utils.audio_mixer import overlay_int16_mono
 from datetime import datetime
 from pydub import AudioSegment
 from pydub.effects import normalize
@@ -21,7 +25,12 @@ from utils.audio import speed_change, trim_silence
 from utils.subtitle import parse_txt, ms_to_ass_time, generate_ass
 from utils.ffmpeg import get_video_duration, get_codec_config, get_best_codec
 from utils.tts_cache import get_cache
-from utils.video_profiles import detect_aspect_ratio, get_blur_filter_params
+from utils.video_profiles import (
+    detect_aspect_ratio,
+    get_blur_filter_params,
+    get_png_overlay_position_expr,
+    get_preprocess_color_params,
+)
 from utils.task_progress import (
     empty_progress,
     get_stage,
@@ -43,9 +52,22 @@ DVOICE_RATE = 1.1
 VOICE_RATE = 1.5
 GTTSVOICE_RATE = 1.5
 EDGE_RATE = "+25%"
-MAX_CONCURRENT_TTS = 3
-CHUNK_SIZE = 15
+MAX_CONCURRENT_TTS = 50
+CHUNK_SIZE = 30
 MAX_RETRIES = 5  # Gioi han retry de tranh loop vo han
+
+
+def _atempo_chain(speed):
+    speed = float(speed)
+    filters = []
+    while speed > 2.0:
+        filters.append("atempo=2.0")
+        speed /= 2.0
+    while speed < 0.5:
+        filters.append("atempo=0.5")
+        speed /= 0.5
+    filters.append(f"atempo={speed:.6f}")
+    return ",".join(filters)
 
 # TikTokTTS config
 TIKTOKTTS_HOST = "http://localhost:8080"
@@ -170,7 +192,8 @@ async def generate_tts_safe(text, output_path, semaphore):
         return False
 
 
-async def run_tts_batch(subs, raw_p, progress=None, progress_file=None):
+async def run_tts_batch(subs, raw_p, progress=None, progress_file=None,
+                        start_index=0, tts_total=None):
     semaphore = asyncio.Semaphore(MAX_CONCURRENT_TTS)
     ext = ".wav" if SELECT_TYPE in ["CHIRP", "NEUTRAL"] and AUDIO_ENCODING == texttospeech.AudioEncoding.LINEAR16 else ".mp3"
     render = get_stage(progress, "render") if progress is not None else None
@@ -186,26 +209,70 @@ async def run_tts_batch(subs, raw_p, progress=None, progress_file=None):
     for i in range(0, len(subs), CHUNK_SIZE):
         end = min(i + CHUNK_SIZE, len(subs))
         tasks = []
-        for index in range(i, end):
+        for local_index in range(i, end):
+            index = start_index + local_index
             if _ready(index):
                 tts_done.add(index)
                 continue
-            tasks.append(generate_tts_safe(subs[index]['text'], _line_path(index), semaphore))
+            tasks.append(generate_tts_safe(subs[local_index]['text'], _line_path(index), semaphore))
 
         if tasks:
             await asyncio.gather(*tasks)
 
-        for index in range(i, end):
+        for index in range(start_index + i, start_index + end):
             if _ready(index):
                 tts_done.add(index)
 
         if render is not None:
             render["tts_done"] = sorted(tts_done)
-            render["tts_total"] = len(subs)
+            render["tts_total"] = tts_total if tts_total is not None else start_index + len(subs)
             if progress_file:
                 save_progress_file(progress_file, progress)
 
-        await asyncio.sleep(0.5)
+        #await asyncio.sleep(0.5)
+
+
+def _parse_subtitle_chunk(chunk_text):
+    pattern = re.compile(r'\[(\d{1,2}):(\d{2}):(\d{2}),(\d{3})\]\s*(.*)')
+    subs = []
+    for line in chunk_text.splitlines():
+        match = pattern.match(line.strip())
+        if not match:
+            continue
+        h, m, s, ms = map(int, match.groups()[:4])
+        start_ms = (h * 3600 + m * 60 + s) * 1000 + ms
+        subs.append({"start_ms": start_ms, "text": match.group(5)})
+    return subs
+
+
+def prefetch_translation_chunks(progress_file, task_dir, poll_interval=0.5):
+    """Generate TTS files as Gemini translation checkpoints become available."""
+    raw_p = os.path.join(os.path.abspath(task_dir), "raw_tmp_audio")
+    os.makedirs(raw_p, exist_ok=True)
+    processed_chunks = set()
+    while True:
+        progress = load_progress_file(progress_file) or {}
+        translate = (progress.get("stages") or {}).get("translate") or {}
+        chunks = translate.get("chunks") or []
+        line_offset = 0
+        for chunk_index, chunk_text in enumerate(chunks):
+            subs = _parse_subtitle_chunk(chunk_text) if isinstance(chunk_text, str) else []
+            if chunk_index not in processed_chunks and subs:
+                processed_chunks.add(chunk_index)
+                total_known_lines = line_offset + len(subs)
+                print(
+                    f"[TTS_PREFETCH] Dịch xong chunk {chunk_index + 1}; "
+                    f"tạo TTS cho dòng {line_offset + 1}-{total_known_lines} song song...",
+                    flush=True,
+                )
+                asyncio.run(run_tts_batch(
+                    subs, raw_p, progress, progress_file,
+                    start_index=line_offset, tts_total=total_known_lines,
+                ))
+            line_offset += len(subs)
+        if translate.get("done"):
+            return
+        time.sleep(poll_interval)
 
 
 def detect_video_aspect(video_path):
@@ -232,9 +299,15 @@ def process_video_only_tts(task_dir, blur_sub, final_output_path, sub_file, spee
                            blur_start_percent=80, blur_end_percent=95, blur_intensity=10,
                            aspect_ratio="auto", font_name="Arial",
                            font_color="#FFFF00", outline_color="#000000", back_color="#80000000", bold=True,
-                           sub_background=True, has_subtitle=True, progress_file=None):
+                           sub_background=True, has_subtitle=True, progress_file=None,
+                           merged_source=None, cut_start=0, cut_end=0, brightness=0,
+                           bgm_file=None, audio_mode="duck", fps=30,
+                           png_path=None, png_pos_x=50, png_pos_y=10,
+                           png_anchor="center",
+                           png_width_percent=40, png_start_time=0, png_end_time=0,
+                           png_full_video=False):
     task_dir = os.path.abspath(task_dir)
-    video_in = os.path.join(task_dir, "original_video.mp4")
+    video_in = os.path.abspath(merged_source) if merged_source else os.path.join(task_dir, "original_video.mp4")
     txt_in = sub_file if sub_file else os.path.join(task_dir, "translated.txt")
     
     # Phát hiện tỷ lệ video: auto hoặc chọn tay
@@ -278,8 +351,11 @@ def process_video_only_tts(task_dir, blur_sub, final_output_path, sub_file, spee
 
     ext = ".wav" if SELECT_TYPE in ["CHIRP", "NEUTRAL"] and AUDIO_ENCODING == texttospeech.AudioEncoding.LINEAR16 else ".mp3"
 
-    video_dur = get_video_duration(video_in)
-    combined_voice = AudioSegment.silent(duration=int(video_dur * 1000), frame_rate=SAMPLE_RATE)
+    source_duration = get_video_duration(video_in)
+    video_dur = (max(0.0, source_duration - cut_start - cut_end) / speed
+                 if merged_source else source_duration)
+    sample_count = max(0, int(video_dur * SAMPLE_RATE))
+    combined_samples = np.zeros(sample_count, dtype=np.int16)
 
     events = []
     is_speed_one = float(speed) == 1.0
@@ -297,7 +373,11 @@ def process_video_only_tts(task_dir, blur_sub, final_output_path, sub_file, spee
                 vr = GTTSVOICE_RATE if SELECT_TYPE == "GTTS" else VOICE_RATE
                 seg = speed_change(seg, vr)
                 duration_ms = len(seg)
-                combined_voice = combined_voice.overlay(seg, position=start_sub_ms)
+                # Sum each utterance into its destination window. This avoids
+                # copying the entire video-length pydub buffer for every line.
+                samples = np.asarray(seg.set_frame_rate(SAMPLE_RATE).set_channels(1).set_sample_width(2).get_array_of_samples(), dtype=np.int16)
+                offset = int(start_sub_ms * SAMPLE_RATE / 1000)
+                overlay_int16_mono(combined_samples, samples, offset)
             except Exception as e:
                 print(f"[!] Loi audio cau {i}: {e}")
 
@@ -310,9 +390,15 @@ def process_video_only_tts(task_dir, blur_sub, final_output_path, sub_file, spee
             events.append(f"Dialogue: 0,{ms_to_ass_time(start_sub_ms)},{ms_to_ass_time(end_sub_ms)},Default,,0,0,0,,{sub['text']}")
 
     combined_audio_file = os.path.join(task_dir, "combined_voice_final.wav")
-    combined_voice.export(combined_audio_file, format="wav")
+    pcm = combined_samples.astype('<i2', copy=False)
+    with wave.open(combined_audio_file, 'wb') as wav_file:
+        wav_file.setnchannels(1)
+        wav_file.setsampwidth(2)
+        wav_file.setframerate(SAMPLE_RATE)
+        wav_file.writeframes(pcm.tobytes())
 
-    # Xay dung filter_complex
+    # Build one video graph in merged mode; safe mode uses the already
+    # preprocessed input and keeps its established render filters.
     if has_subtitle:
         temp_ass = os.path.join(task_dir, "final_sub_generated.ass")
         # Luôn đặt phụ đề trong vùng blur, bất kể flag --blur có bật hay không
@@ -327,16 +413,18 @@ def process_video_only_tts(task_dir, blur_sub, final_output_path, sub_file, spee
                      border_style=border_style, outline=outline_val, shadow=shadow_val)
 
         v_filter = f"ass='{temp_ass}'"
-        if blur_sub:
+        if blur_sub and not merged_source:
             blur_crop = blur_params["crop"]
             blur_overlay = blur_params["overlay"]
             v_filter = f"split[m][s];[s]crop={blur_crop},{blur_params['blur']}[sb];[m][sb]overlay={blur_overlay},{v_filter}[vout]"
+        elif merged_source:
+            pass  # the merged graph attaches the final [vout] label itself
         else:
             v_filter = f"{v_filter}[vout]"
     else:
         # Khong co subtitle: bo qua ASS, chi xu ly blur neu co
         temp_ass = None
-        if blur_sub:
+        if blur_sub and not merged_source:
             blur_crop = blur_params["crop"]
             blur_overlay = blur_params["overlay"]
             v_filter = f"split[m][s];[s]crop={blur_crop},{blur_params['blur']}[sb];[m][sb]overlay={blur_overlay}[vout]"
@@ -345,18 +433,104 @@ def process_video_only_tts(task_dir, blur_sub, final_output_path, sub_file, spee
 
     codec_cfg = get_codec_config(quality, device)
 
-    a_filter = f"[0:a]volume=0.1[orig];[1:a]volume=2[v_tts];[orig][v_tts]amix=inputs=2:duration=first[aout]"
+    inputs = []
+    graph = []
+    video_label = "0:v"
+    if merged_source:
+        if cut_start > 0:
+            inputs.extend(["-ss", str(cut_start)])
+        kept_duration = max(0.0, source_duration - cut_start - cut_end)
+        if cut_end > 0 or cut_start > 0:
+            inputs.extend(["-t", str(kept_duration)])
+        inputs.extend(["-i", video_in, "-i", combined_audio_file])
+
+        contrast, saturation = get_preprocess_color_params(video_in)
+        brightness_filter = f":brightness={round(brightness / 100.0, 3)}" if brightness else ""
+        video_filters = (
+            "hflip,crop=iw*0.99:ih:iw*0.01:0,"
+            f"eq=contrast={contrast}:saturation={saturation}:brightness=0.01{brightness_filter},"
+            f"fps={min(max(int(fps), 1), 60)},setpts={round(1.0 / speed, 3)}*PTS"
+        )
+        graph.append(f"[0:v]{video_filters}[vpre]")
+        video_label = "vpre"
+
+        next_input_index = 2
+        if png_path and os.path.exists(png_path):
+            inputs.extend(["-i", png_path])
+            scale = f"scale=iw*{png_width_percent}/100:-1,format=rgba"
+            enable = ""
+            if not png_full_video and png_end_time > 0:
+                enable = f":enable='between(t,{png_start_time},{png_end_time})'"
+            elif not png_full_video and png_start_time > 0:
+                enable = f":enable='gte(t,{png_start_time})'"
+            graph.append(f"[{next_input_index}:v]{scale}[wm]")
+            next_input_index += 1
+            png_x, png_y = get_png_overlay_position_expr(
+                png_anchor, png_pos_x, png_pos_y
+            )
+            graph.append(
+                f"[{video_label}][wm]overlay={png_x}:{png_y}{enable}[vpng]"
+            )
+            video_label = "vpng"
+
+        if blur_sub:
+            graph.append(
+                f"[{video_label}]split[vmain][vblur_src]"
+            )
+            graph.append(
+                f"[vblur_src]crop={blur_params['crop']},{blur_params['blur']}[vblur]"
+            )
+            graph.append(
+                f"[vmain][vblur]overlay={blur_params['overlay']}[vblurred]"
+            )
+            video_label = "vblurred"
+
+        if has_subtitle:
+            graph.append(f"[{video_label}]{v_filter}[vout]")
+        else:
+            graph.append(f"[{video_label}]null[vout]")
+
+        bgm_path = os.path.abspath(os.path.join("bgm", bgm_file)) if bgm_file else None
+        has_bgm = bool(bgm_path and os.path.exists(bgm_path))
+        audio_speed_filter = _atempo_chain(speed)
+        if has_bgm:
+            inputs.extend(["-stream_loop", "-1", "-i", bgm_path])
+            bgm_input_index = next_input_index
+        if has_bgm and audio_mode != "mute":
+            graph.extend([
+                f"[0:a]volume=0.4,{audio_speed_filter}[aorig]",
+                f"[{bgm_input_index}:a]{audio_speed_filter},volume=0.2[abgm]",
+                "[aorig][abgm]amix=inputs=2:duration=first,aresample=48000[abase]",
+            ])
+        elif has_bgm:
+            graph.append(f"[{bgm_input_index}:a]{audio_speed_filter},volume=0.5,aresample=48000[abase]")
+        elif audio_mode == "mute":
+            graph.append(f"[0:a]volume=0,{audio_speed_filter},aresample=48000[abase]")
+        else:
+            graph.append(f"[0:a]{audio_speed_filter},aresample=48000[abase]")
+        graph.extend([
+            f"[abase]volume=0.1,apad=whole_dur={video_dur:.6f}[orig]",
+            "[1:a]volume=2[v_tts]",
+            "[orig][v_tts]amix=inputs=2:duration=first[aout]",
+        ])
+        a_filter = ";".join(graph)
+    else:
+        inputs = ["-i", video_in, "-i", combined_audio_file]
+        a_filter = (
+            f"[0:a]volume=0.1,apad=whole_dur={video_dur:.6f}[orig];"
+            "[1:a]volume=2[v_tts];[orig][v_tts]amix=inputs=2:duration=first[aout]"
+        )
     filter_script_path = os.path.join(task_dir, "ffmpeg_filter_script.txt")
     with open(filter_script_path, "w", encoding='utf-8') as f:
-        f.write(f"[0:v]{v_filter};{a_filter}")
+        f.write((a_filter if merged_source else f"[0:v]{v_filter};{a_filter}"))
 
     tmp_output_path = final_output_path + ".part.mp4"
     cmd = [
         "ffmpeg", "-y",
-        "-i", video_in,
-        "-i", combined_audio_file,
-        "-filter_complex", f"[0:v]{v_filter};{a_filter}",
+        *inputs,
+        "-filter_complex", (a_filter if merged_source else f"[0:v]{v_filter};{a_filter}"),
         "-map", "[vout]", "-map", "[aout]",
+        *( ["-t", f"{video_dur:.6f}"] if merged_source else [] ),
         "-c:v", codec_cfg["codec"],
         "-preset", codec_cfg["preset"],
         "-cq", codec_cfg["cq"],
@@ -396,7 +570,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--task_dir", required=True)
     parser.add_argument("--blur", action="store_true")
-    parser.add_argument("--output", required=True)
+    parser.add_argument("--output", default=None)
     parser.add_argument("--sub", default=None)
     parser.add_argument("--speed", type=float, default=1.0)
     parser.add_argument("--tts_engine", default="EDGE")
@@ -424,6 +598,22 @@ if __name__ == "__main__":
     parser.add_argument("--sub_background", default="True", help="Bật/tắt nền phụ đề (True/False)")
     parser.add_argument("--has_subtitle", default="True", help="Co chay TTS+chen phu de hay khong (True/False)")
     parser.add_argument("--progress", default=None, help="File progress.json cua task")
+    parser.add_argument("--merged_source", default=None)
+    parser.add_argument("--cut_start", type=float, default=0)
+    parser.add_argument("--cut_end", type=float, default=0)
+    parser.add_argument("--brightness", type=int, default=0)
+    parser.add_argument("--audio_mode", choices=["duck", "mute"], default="duck")
+    parser.add_argument("--fps", type=int, default=30)
+    parser.add_argument("--png", default=None)
+    parser.add_argument("--png_pos_x", type=float, default=50)
+    parser.add_argument("--png_pos_y", type=float, default=10)
+    parser.add_argument("--png_anchor", choices=["center", "top_left"], default="center")
+    parser.add_argument("--png_width_percent", type=float, default=40)
+    parser.add_argument("--png_start_time", type=float, default=0)
+    parser.add_argument("--png_end_time", type=float, default=0)
+    parser.add_argument("--png_full_video", action="store_true")
+    parser.add_argument("--bgm", default=None)
+    parser.add_argument("--prefetch_translation_chunks", action="store_true")
     args = parser.parse_args()
 
     SELECT_TYPE = args.tts_engine.upper()
@@ -438,6 +628,13 @@ if __name__ == "__main__":
     TIKTOKTTS_VOICE = args.tiktok_voice
 
     init_google_client()
+    if args.prefetch_translation_chunks:
+        if not args.progress:
+            parser.error("--progress is required for TTS prefetch mode")
+        prefetch_translation_chunks(args.progress, args.task_dir)
+        raise SystemExit(0)
+    if not args.output:
+        parser.error("--output is required for render mode")
     sub_bg = args.sub_background.lower() in ("true", "1", "yes")
     has_subtitle = args.has_subtitle.lower() in ("true", "1", "yes")
     process_video_only_tts(args.task_dir, args.blur, args.output, args.sub, args.speed,
@@ -451,4 +648,12 @@ if __name__ == "__main__":
                            font_color=args.font_color, outline_color=args.outline_color,
                            back_color=args.back_color,
                             bold=True, sub_background=sub_bg, has_subtitle=has_subtitle,
-                            progress_file=args.progress)
+                            progress_file=args.progress, merged_source=args.merged_source,
+                            cut_start=args.cut_start, cut_end=args.cut_end,
+                            brightness=args.brightness, bgm_file=args.bgm,
+                            audio_mode=args.audio_mode, fps=args.fps, png_path=args.png,
+                            png_pos_x=args.png_pos_x, png_pos_y=args.png_pos_y,
+                            png_anchor=args.png_anchor,
+                            png_width_percent=args.png_width_percent,
+                            png_start_time=args.png_start_time, png_end_time=args.png_end_time,
+                            png_full_video=args.png_full_video)
